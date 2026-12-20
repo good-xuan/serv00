@@ -1,244 +1,416 @@
-const http = require('http');
-const net = require('net');
-const fs = require('fs');
-const path = require('path');
-const crypto = require('crypto');
+"use strict";
 
-// ================= 配置区域 =================
-const PORT = parseInt(process.env.SERVER_PORT || process.env.PORT || 3100);
-const UUID = '27848739-7e62-4138-9fd3-098a639643c9'; // 你的 UUID
-const WS_PATH = '/nodevless'; // 你的路径
+const fs = require("node:fs/promises");
+const http = require("node:http");
+const net = require("node:net");
+const dgram = require("node:dgram");
+const crypto = require("node:crypto");
+const path = require("node:path");
 
-// WebSocket GUID 魔法字符串 (RFC 6455 标准固定值)
-const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
+// ---------- 环境变量配置 ----------
+const parsePort = (raw, fallback, name) => {
+  const value = raw === undefined || raw === "" ? fallback : Number(raw);
+  if (!Number.isInteger(value) || value < 1 || value > 65535) {
+    throw new Error(`Invalid port for ${name}: ${raw}`);
+  }
+  return value;
+};
 
-// ================= HTTP 服务 (伪装站) =================
-const server = http.createServer((req, res) => {
-    if (req.url === '/' || req.url === '/index.html') {
-        const htmlPath = path.join(__dirname, 'index.html');
-        // 如果没有 html 文件，直接返回一段文本
-        if (fs.existsSync(htmlPath)) {
-            res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-            fs.createReadStream(htmlPath).pipe(res);
-        } else {
-            res.writeHead(200);
-            res.end('<h1>Welcome to Native Node Server</h1>');
-        }
-    } else {
-        res.writeHead(404);
-        res.end('Not Found');
+const SERVER_PORT = parsePort(process.env.SERVER_PORT || process.env.PORT, 3000, "SERVER_PORT");
+const NODE_REMARK = process.env.LINK_NAME || "Node-WS";
+const CDN_HOST = process.env.CDN_HOST || "www.visa.com.sg";
+const CUSTOM_DOMAIN = process.env.CUSTOM_DOMAIN || CDN_HOST;
+const STATE_FILE_PATH = path.join(__dirname, ".sys_data");
+const SHARE_LINK_PATH = path.join(__dirname, "LINK.txt");
+const WS_MAGIC_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+const MAX_WS_FRAME_BYTES = 16 * 1024 * 1024;
+const VLESS_RESPONSE_HEADER = Buffer.from([0x00, 0x00]);
+
+// ---------- 持久化与工具 ----------
+const writeFileAtomic = async (filePath, content, mode = 0o600) => {
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  try {
+    await fs.writeFile(tmpPath, content, { mode });
+    await fs.rename(tmpPath, filePath);
+  } catch (err) {
+    await fs.rm(tmpPath, { force: true }).catch(() => {});
+    throw err;
+  }
+};
+
+const loadCredentials = async () => {
+  let state = {};
+  try {
+    state = JSON.parse(await fs.readFile(STATE_FILE_PATH, "utf8"));
+  } catch {}
+
+  const uuid = (process.env.UUID || state.uuid || crypto.randomUUID()).trim().toLowerCase();
+  const rawPath = process.env.WS_PATH || state.wsPath || `/${crypto.randomBytes(4).toString("hex")}`;
+  const wsPath = rawPath.startsWith("/") ? rawPath : `/${rawPath}`;
+
+  if (state.uuid !== uuid || state.wsPath !== wsPath) {
+    await writeFileAtomic(
+      STATE_FILE_PATH,
+      `${JSON.stringify({ ...state, uuid, wsPath }, null, 2)}\n`,
+      0o600
+    );
+  }
+
+  const uuidHex = uuid.replace(/-/g, "");
+  if (!/^[0-9a-f]{32}$/.test(uuidHex)) {
+    throw new Error(`Invalid UUID: ${uuid}`);
+  }
+  return { uuid, uuidBuf: Buffer.from(uuidHex, "hex"), wsPath };
+};
+
+const buildVlessWsLink = (uuid, wsPath) => {
+  const url = new URL(`vless://${uuid}@${CDN_HOST}:443`);
+  const params = url.searchParams;
+  params.set("encryption", "none");
+  params.set("security", "tls");
+  params.set("sni", CUSTOM_DOMAIN);
+  params.set("fp", "random");
+  params.set("alpn", "http/1.1");
+  params.set("type", "ws");
+  params.set("host", CUSTOM_DOMAIN);
+  params.set("path", wsPath);
+  url.hash = encodeURIComponent(NODE_REMARK);
+  return `${url.toString()}\n`;
+};
+
+// ---------- 极简 RFC 6455 WebSocket 编解码 ----------
+const encodeWsFrame = (payload, opcode = 0x02) => {
+  const data = Buffer.isBuffer(payload) ? payload : Buffer.from(payload);
+  const len = data.length;
+  let header;
+
+  if (len < 126) {
+    header = Buffer.allocUnsafe(2);
+    header[0] = 0x80 | opcode;
+    header[1] = len;
+  } else if (len < 65536) {
+    header = Buffer.allocUnsafe(4);
+    header[0] = 0x80 | opcode;
+    header[1] = 126;
+    header.writeUInt16BE(len, 2);
+  } else {
+    header = Buffer.allocUnsafe(10);
+    header[0] = 0x80 | opcode;
+    header[1] = 127;
+    header.writeBigUInt64BE(BigInt(len), 2);
+  }
+
+  return Buffer.concat([header, data]);
+};
+
+// 返回 null 表示数据不够，需要继续缓冲
+const tryDecodeWsFrame = (buf) => {
+  if (buf.length < 2) return null;
+  const fin = (buf[0] & 0x80) !== 0;
+  const opcode = buf[0] & 0x0f;
+  const masked = (buf[1] & 0x80) !== 0;
+  let payloadLen = buf[1] & 0x7f;
+  let offset = 2;
+
+  if (payloadLen === 126) {
+    if (buf.length < 4) return null;
+    payloadLen = buf.readUInt16BE(2);
+    offset = 4;
+  } else if (payloadLen === 127) {
+    if (buf.length < 10) return null;
+    const bigLen = buf.readBigUInt64BE(2);
+    if (bigLen > BigInt(MAX_WS_FRAME_BYTES)) {
+      throw new Error("WebSocket frame too large");
     }
-});
+    payloadLen = Number(bigLen);
+    offset = 10;
+  }
 
-// ================= WebSocket 协议升级与处理 =================
-server.on('upgrade', (req, socket, head) => {
-    // 1. 检查路径
-    const pathname = new URL(req.url, `http://${req.headers.host}`).pathname;
-    if (pathname !== WS_PATH) {
-        socket.destroy();
+  if (payloadLen > MAX_WS_FRAME_BYTES) {
+    throw new Error("WebSocket frame too large");
+  }
+
+  const maskOffset = offset;
+  if (masked) offset += 4;
+  if (buf.length < offset + payloadLen) return null;
+
+  const payload = Buffer.allocUnsafe(payloadLen);
+  if (masked) {
+    const m0 = buf[maskOffset];
+    const m1 = buf[maskOffset + 1];
+    const m2 = buf[maskOffset + 2];
+    const m3 = buf[maskOffset + 3];
+    for (let i = 0; i < payloadLen; i++) {
+      const m = i & 3;
+      const maskByte = m === 0 ? m0 : m === 1 ? m1 : m === 2 ? m2 : m3;
+      payload[i] = buf[offset + i] ^ maskByte;
+    }
+  } else {
+    buf.copy(payload, 0, offset, offset + payloadLen);
+  }
+
+  return {
+    fin,
+    opcode,
+    payload,
+    totalLength: offset + payloadLen,
+  };
+};
+
+// ---------- VLESS v0 协议头解析 ----------
+const parseVlessHeader = (chunk, expectedUuidBuf) => {
+  if (chunk.length < 24) return { error: "Header too short" };
+  const version = chunk[0];
+  if (version !== 0) return { error: `Unsupported VLESS version: ${version}` };
+
+  const clientUuid = chunk.subarray(1, 17);
+  if (!crypto.timingSafeEqual(clientUuid, expectedUuidBuf)) {
+    return { error: "Invalid UUID" };
+  }
+
+  const addonsLen = chunk[17];
+  let offset = 18 + addonsLen;
+  if (chunk.length < offset + 4) return { error: "Incomplete command/port" };
+
+  const cmd = chunk[offset]; // 1 = TCP, 2 = UDP
+  offset += 1;
+  const port = chunk.readUInt16BE(offset);
+  offset += 2;
+  const addrType = chunk[offset];
+  offset += 1;
+
+  let host = "";
+  if (addrType === 1) {
+    if (chunk.length < offset + 4) return { error: "Incomplete IPv4 address" };
+    host = `${chunk[offset]}.${chunk[offset + 1]}.${chunk[offset + 2]}.${chunk[offset + 3]}`;
+    offset += 4;
+  } else if (addrType === 2) {
+    if (chunk.length < offset + 1) return { error: "Incomplete domain length" };
+    const domainLen = chunk[offset];
+    offset += 1;
+    if (chunk.length < offset + domainLen) return { error: "Incomplete domain" };
+    host = chunk.subarray(offset, offset + domainLen).toString("utf8");
+    offset += domainLen;
+  } else if (addrType === 3) {
+    if (chunk.length < offset + 16) return { error: "Incomplete IPv6 address" };
+    const parts = [];
+    for (let i = 0; i < 16; i += 2) {
+      parts.push(chunk.readUInt16BE(offset + i).toString(16));
+    }
+    host = parts.join(":");
+    offset += 16;
+  } else {
+    return { error: `Unsupported address type: ${addrType}` };
+  }
+
+  if (cmd !== 1 && cmd !== 2) {
+    return { error: `Unsupported command: ${cmd}` };
+  }
+
+  return {
+    cmd,
+    host,
+    port,
+    addrType,
+    rawData: chunk.subarray(offset),
+  };
+};
+
+// ---------- 处理单条 VLESS-WS 会话 ----------
+const handleVlessWsSession = (wsSocket, head, expectedUuidBuf) => {
+  wsSocket.setNoDelay(true);
+
+  let rxBuf = head.length > 0 ? Buffer.from(head) : Buffer.alloc(0);
+  let fragChunks = [];
+  let headerParsed = false;
+  let respHeaderSent = false;
+  let closed = false;
+  let remoteTcp = null;
+  let remoteUdp = null;
+  let udpRxBuf = Buffer.alloc(0);
+
+  const sendWsBinary = (data) => {
+    if (closed || wsSocket.destroyed) return false;
+    const out = respHeaderSent ? data : Buffer.concat([VLESS_RESPONSE_HEADER, data]);
+    respHeaderSent = true;
+    return wsSocket.write(encodeWsFrame(out, 0x02));
+  };
+
+  const cleanup = () => {
+    if (closed) return;
+    closed = true;
+    if (remoteTcp && !remoteTcp.destroyed) remoteTcp.destroy();
+    if (remoteUdp) {
+      try { remoteUdp.close(); } catch {}
+      remoteUdp = null;
+    }
+    if (!wsSocket.destroyed) {
+      wsSocket.end(encodeWsFrame(Buffer.alloc(0), 0x08));
+      wsSocket.destroy();
+    }
+  };
+
+  const forwardUdpPayload = (chunk, targetHost, targetPort) => {
+    udpRxBuf = udpRxBuf.length ? Buffer.concat([udpRxBuf, chunk]) : chunk;
+    while (udpRxBuf.length >= 2) {
+      const pktLen = udpRxBuf.readUInt16BE(0);
+      if (udpRxBuf.length < 2 + pktLen) break;
+      const pkt = udpRxBuf.subarray(2, 2 + pktLen);
+      udpRxBuf = udpRxBuf.subarray(2 + pktLen);
+      remoteUdp?.send(pkt, targetPort, targetHost);
+    }
+  };
+
+  const onVlessPayload = (payload) => {
+    if (!headerParsed) {
+      const parsed = parseVlessHeader(payload, expectedUuidBuf);
+      if (parsed.error) {
+        cleanup();
         return;
+      }
+      headerParsed = true;
+
+      if (parsed.cmd === 1) {
+        // TCP 出站
+        remoteTcp = net.connect({ host: parsed.host, port: parsed.port });
+        remoteTcp.setNoDelay(true);
+
+        remoteTcp.on("connect", () => {
+          if (parsed.rawData.length > 0) {
+            remoteTcp.write(parsed.rawData);
+          }
+        });
+        remoteTcp.on("data", (data) => {
+          if (!sendWsBinary(data)) {
+            remoteTcp.pause();
+            wsSocket.once("drain", () => remoteTcp?.resume());
+          }
+        });
+        remoteTcp.on("error", cleanup);
+        remoteTcp.on("end", cleanup);
+        remoteTcp.on("close", cleanup);
+      } else {
+        // UDP 出站（VLESS UDP 包以 2 字节大端长度前缀分帧）
+        const udpType = parsed.addrType === 3 ? "udp6" : "udp4";
+        remoteUdp = dgram.createSocket(udpType);
+        remoteUdp.on("message", (msg) => {
+          const lenBuf = Buffer.allocUnsafe(2);
+          lenBuf.writeUInt16BE(msg.length, 0);
+          sendWsBinary(Buffer.concat([lenBuf, msg]));
+        });
+        remoteUdp.on("error", cleanup);
+        if (parsed.rawData.length > 0) {
+          forwardUdpPayload(parsed.rawData, parsed.host, parsed.port);
+        }
+      }
+      return;
     }
 
-    // 2. WebSocket 握手 (Handshake)
-    const key = req.headers['sec-websocket-key'];
-    const acceptKey = crypto.createHash('sha1')
-        .update(key + WS_GUID)
-        .digest('base64');
+    if (remoteTcp && !remoteTcp.destroyed) {
+      remoteTcp.write(payload);
+    } else if (remoteUdp) {
+      // 复用已解析的目标端口/地址（简单场景，若需多目标 UDP 建议走 DNS/单目标）
+      cleanup();
+    }
+  };
 
-    const responseHeaders = [
-        'HTTP/1.1 101 Switching Protocols',
-        'Upgrade: websocket',
-        'Connection: Upgrade',
-        `Sec-WebSocket-Accept: ${acceptKey}`,
-        '\r\n'
-    ];
-    socket.write(responseHeaders.join('\r\n'));
+  const drainWsBuffer = () => {
+    try {
+      while (!closed && rxBuf.length >= 2) {
+        const frame = tryDecodeWsFrame(rxBuf);
+        if (!frame) break;
+        rxBuf = rxBuf.subarray(frame.totalLength);
 
-    // 3. 处理 WebSocket 数据流
-    // 我们需要一个状态机来处理 TCP 数据包（可能粘包或分包）
-    let buffer = Buffer.alloc(0);
-    let remoteSocket = null;
-    let isVlessHeaderParsed = false;
-
-    socket.on('data', (chunk) => {
-        // 将新数据追加到缓存
-        buffer = Buffer.concat([buffer, chunk]);
-
-        // 循环处理缓存中的帧
-        while (buffer.length > 0) {
-            const frame = decodeWSFrame(buffer);
-            if (!frame) break; // 数据不够，等待下一个 chunk
-
-            // 从缓存中移除已处理的帧
-            buffer = buffer.slice(frame.frameLength);
-
-            // 处理 Payload (Opcode 1=Text, 2=Binary, 8=Close)
-            if (frame.opcode === 0x8) {
-                socket.end(); // 收到关闭帧
-                if (remoteSocket) remoteSocket.end();
-                return;
-            }
-
-            // VLESS 逻辑处理 (数据在 frame.payload 中)
-            if (!isVlessHeaderParsed) {
-                // --- VLESS 头部解析 ---
-                const msg = frame.payload;
-                if (msg.length < 17) return; // 长度不够
-
-                // 校验 UUID
-                const clientUuid = parseUuid(msg.slice(1, 17));
-                if (clientUuid !== UUID) {
-                    socket.end();
-                    return;
-                }
-
-                // 解析目标地址
-                let cursor = 17;
-                const addonsLen = msg[cursor];
-                cursor += 1 + addonsLen;
-                
-                const command = msg[cursor]; // 1=TCP
-                cursor++;
-                const remotePort = msg.readUInt16BE(cursor);
-                cursor += 2;
-                const addrType = msg[cursor];
-                cursor++;
-
-                let remoteAddr = '';
-                if (addrType === 1) { // IPv4
-                    remoteAddr = msg.slice(cursor, cursor + 4).join('.');
-                    cursor += 4;
-                } else if (addrType === 2) { // Domain
-                    const domainLen = msg[cursor];
-                    cursor++;
-                    remoteAddr = msg.slice(cursor, cursor + domainLen).toString();
-                    cursor += domainLen;
-                } else if (addrType === 3) { // IPv6
-                    remoteAddr = msg.slice(cursor, cursor + 16).toString('hex').match(/.{1,4}/g).join(':');
-                    cursor += 16;
-                }
-
-                // 连接目标
-                remoteSocket = net.createConnection(remotePort, remoteAddr, () => {
-                    // 连接成功，回复 VLESS 响应头部 0x00 0x00
-                    // 注意：必须封装在 WebSocket 帧中发回给客户端
-                    const vlessRes = Buffer.from([0, 0]);
-                    const wsFrame = encodeWSFrame(vlessRes);
-                    socket.write(wsFrame);
-
-                    // 如果握手包还有剩余数据(payload)，转发给目标
-                    if (cursor < msg.length) {
-                        remoteSocket.write(msg.slice(cursor));
-                    }
-                });
-
-                remoteSocket.on('data', (data) => {
-                    // 收到目标网站数据 -> 封装成 WS 帧 -> 发给客户端
-                    const wsFrame = encodeWSFrame(data);
-                    socket.write(wsFrame);
-                });
-
-                remoteSocket.on('error', () => socket.end());
-                remoteSocket.on('end', () => socket.end());
-
-                isVlessHeaderParsed = true;
-            } else {
-                // --- 已建立连接，直接解包转发 ---
-                if (remoteSocket && !remoteSocket.destroyed) {
-                    remoteSocket.write(frame.payload);
-                }
-            }
+        if (frame.opcode === 0x08) {
+          cleanup();
+          return;
         }
+        if (frame.opcode === 0x09) {
+          if (!wsSocket.destroyed) wsSocket.write(encodeWsFrame(frame.payload, 0x0a));
+          continue;
+        }
+        if (frame.opcode === 0x0a) continue;
+
+        if (frame.opcode === 0x02 || frame.opcode === 0x01 || frame.opcode === 0x00) {
+          if (frame.fin && fragChunks.length === 0) {
+            onVlessPayload(frame.payload);
+          } else {
+            fragChunks.push(frame.payload);
+            if (frame.fin) {
+              const combined = Buffer.concat(fragChunks);
+              fragChunks = [];
+              onVlessPayload(combined);
+            }
+          }
+        }
+      }
+    } catch {
+      cleanup();
+    }
+  };
+
+  wsSocket.on("data", (chunk) => {
+    rxBuf = rxBuf.length ? Buffer.concat([rxBuf, chunk]) : chunk;
+    drainWsBuffer();
+  });
+  wsSocket.on("error", cleanup);
+  wsSocket.on("close", cleanup);
+  wsSocket.on("end", cleanup);
+
+  if (rxBuf.length > 0) drainWsBuffer();
+};
+
+// ---------- 主流程 ----------
+(async () => {
+  const { uuid, uuidBuf, wsPath } = await loadCredentials();
+  await writeFileAtomic(SHARE_LINK_PATH, buildVlessWsLink(uuid, wsPath), 0o600);
+
+  const server = http.createServer((req, res) => {
+    req.resume();
+    res.writeHead(403, {
+      "Content-Type": "text/plain; charset=utf-8",
+      Connection: "close",
     });
+    res.end("Access Denied");
+  });
 
-    socket.on('error', () => { if (remoteSocket) remoteSocket.destroy(); });
-    socket.on('end', () => { if (remoteSocket) remoteSocket.destroy(); });
-});
+  server.on("upgrade", (req, socket, head) => {
+    const reqPath = (req.url || "/").split(/[?#]/, 1)[0];
+    const upgradeHeader = String(req.headers.upgrade || "").toLowerCase();
+    const wsKey = req.headers["sec-websocket-key"];
 
-// ================= 辅助函数：解码 WebSocket 帧 =================
-function decodeWSFrame(data) {
-    if (data.length < 2) return null;
-
-    // 解析头部
-    // byte 0: FIN(1) RSV(3) Opcode(4)
-    const opcode = data[0] & 0x0f;
-    // byte 1: Mask(1) PayloadLen(7)
-    const masked = (data[1] >> 7) === 1;
-    let payloadLen = data[1] & 0x7f;
-    let offset = 2;
-
-    // 解析扩展长度
-    if (payloadLen === 126) {
-        if (data.length < 4) return null;
-        payloadLen = data.readUInt16BE(2);
-        offset += 2;
-    } else if (payloadLen === 127) {
-        if (data.length < 10) return null;
-        // JS 整数最大安全值 2^53，这里简化处理，只读后32位（通常够用）
-        payloadLen = data.readUInt32BE(6); 
-        offset += 8;
+    if (reqPath !== wsPath || upgradeHeader !== "websocket" || typeof wsKey !== "string") {
+      socket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+      socket.destroy();
+      return;
     }
 
-    // 解析 Mask Key
-    let maskKey = null;
-    if (masked) {
-        if (data.length < offset + 4) return null;
-        maskKey = data.slice(offset, offset + 4);
-        offset += 4;
-    }
+    const acceptKey = crypto
+      .createHash("sha1")
+      .update(`${wsKey}${WS_MAGIC_GUID}`)
+      .digest("base64");
 
-    // 检查数据是否完整
-    if (data.length < offset + payloadLen) return null;
+    socket.write(
+      [
+        "HTTP/1.1 101 Switching Protocols",
+        "Upgrade: websocket",
+        "Connection: Upgrade",
+        `Sec-WebSocket-Accept: ${acceptKey}`,
+        "\r\n",
+      ].join("\r\n")
+    );
 
-    // 提取 Payload 并解码 (XOR)
-    const payload = data.slice(offset, offset + payloadLen);
-    if (masked) {
-        for (let i = 0; i < payload.length; i++) {
-            payload[i] ^= maskKey[i % 4];
-        }
-    }
+    handleVlessWsSession(socket, head, uuidBuf);
+  });
 
-    return {
-        opcode,
-        payload,
-        frameLength: offset + payloadLen
-    };
-}
+  for (const signal of ["SIGINT", "SIGTERM"]) {
+    process.once(signal, () => {
+      server.closeAllConnections?.();
+      server.close(() => process.exit(0));
+    });
+  }
 
-// ================= 辅助函数：封装 WebSocket 帧 =================
-function encodeWSFrame(data) {
-    // 服务器发给客户端：FIN=1, Opcode=2(Binary), Mask=0
-    let header;
-    const len = data.length;
-
-    if (len <= 125) {
-        header = Buffer.from([0x82, len]);
-    } else if (len <= 65535) {
-        header = Buffer.alloc(4);
-        header[0] = 0x82;
-        header[1] = 126;
-        header.writeUInt16BE(len, 2);
-    } else {
-        header = Buffer.alloc(10);
-        header[0] = 0x82;
-        header[1] = 127;
-        // 简化：假设长度不超过 32位整数
-        header.writeUInt32BE(0, 2);
-        header.writeUInt32BE(len, 6);
-    }
-
-    return Buffer.concat([header, data]);
-}
-
-// ================= 辅助函数：UUID 转换 =================
-function parseUuid(buffer) {
-    const hex = buffer.toString('hex');
-    return `${hex.substr(0, 8)}-${hex.substr(8, 4)}-${hex.substr(12, 4)}-${hex.substr(16, 4)}-${hex.substr(20)}`;
-}
-
-// 启动
-server.listen(PORT, () => {
-    console.log(`Native Node VLESS Server running on port ${PORT}`);
-    console.log(`Path: ${WS_PATH}`);
-    console.log(`UUID: ${UUID}`);
-});
+  server.listen(SERVER_PORT, "0.0.0.0", () => {
+    console.log("✅ Running...");
+  });
+})();
