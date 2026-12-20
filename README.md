@@ -13,7 +13,7 @@
 ### Linux 更新 Xray
 
 ```bash
-wget -qO- [https://raw.githubusercontent.com/good-xuan/serv00/refs/heads/main/linux_xray.sh](https://raw.githubusercontent.com/good-xuan/serv00/refs/heads/main/linux_xray.sh) | bash
+wget -qO- (https://raw.githubusercontent.com/good-xuan/serv00/refs/heads/main/linux_xray.sh) | bash
 ```
 
 ### 安装 sing-box
@@ -21,7 +21,7 @@ wget -qO- [https://raw.githubusercontent.com/good-xuan/serv00/refs/heads/main/li
 项目地址：[frankiejun/serv00-play](https://github.com/frankiejun/serv00-play)
 
 ```bash
-bash <(curl -Ls [https://raw.githubusercontent.com/frankiejun/serv00-play/main/start.sh](https://raw.githubusercontent.com/frankiejun/serv00-play/main/start.sh))
+bash <(curl -Ls https://raw.githubusercontent.com/k0baya/x-for-serv00/main/entrypoint.sh)
 ```
 
 ## 3. 环境重置
@@ -32,7 +32,7 @@ bash <(curl -Ls [https://raw.githubusercontent.com/frankiejun/serv00-play/main/s
 如果环境弄乱，可使用 [k0baya/X-for-serv00](https://github.com/k0baya/X-for-serv00) 重置：
 
 ```bash
-bash <(curl -Ls [https://raw.githubusercontent.com/k0baya/x-for-serv00/main/reset.sh](https://raw.githubusercontent.com/k0baya/x-for-serv00/main/reset.sh))
+bash <(curl -Ls (https://raw.githubusercontent.com/k0baya/x-for-serv00/main/reset.sh))
 ```
 
 ## 4. 配置示例参考
