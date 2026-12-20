@@ -46,5 +46,5 @@ bash <(curl -Ls (https://raw.githubusercontent.com/k0baya/x-for-serv00/main/rese
 >[!WARNING]
 >需要立即注意以防止出现问题的紧急信息。
 
-[!CAUTION]
-提示某些操作可能带来的风险或负面后果。
+>[!CAUTION]
+>提示某些操作可能带来的风险或负面后果。
