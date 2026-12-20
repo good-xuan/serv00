@@ -7,12 +7,14 @@ const { once } = require("node:events");
 const path = require("node:path");
 const { spawn, execFile } = require("node:child_process");
 const crypto = require("node:crypto");
-const { Readable } = require("node:stream");
+const zlib = require("node:zlib");
+const { Readable, Transform } = require("node:stream");
 const { pipeline } = require("node:stream/promises");
 const { setTimeout: delay } = require("node:timers/promises");
 const { promisify } = require("node:util");
 
 const execFileAsync = promisify(execFile);
+const IO_CHUNK_SIZE = 16 * 1024;
 
 // ---------- 环境变量配置（保留原有环境变量名） ----------
 const parsePort = (raw, fallback, name) => {
@@ -162,6 +164,183 @@ const downloadFile = async (url, destPath, { retries = 3, baseDelayMs = 2_000 } 
   }
 };
 
+const hasUnzipCommand = () =>
+  execFileAsync("unzip", ["-v"], { timeout: 5_000, maxBuffer: 64 * 1024 })
+    .then(() => true)
+    .catch(() => false);
+
+const readExact = async (fh, buffer, length, position) => {
+  let offset = 0;
+  while (offset < length) {
+    const { bytesRead } = await fh.read(buffer, offset, length - offset, position + offset);
+    if (bytesRead === 0) {
+      throw new Error("Unexpected EOF while reading ZIP archive");
+    }
+    offset += bytesRead;
+  }
+};
+
+const extractZipEntry = async (archivePath, targetName, outputPath) => {
+  const targetNameBytes = Buffer.from(targetName, "utf8");
+  const fh = await fs.open(archivePath, "r");
+
+  try {
+    const { size: fileSize } = await fh.stat();
+    if (fileSize < 22) {
+      throw new Error("Invalid ZIP file: too small");
+    }
+
+    const tailLen = Math.min(fileSize, 65557);
+    const tailBuf = Buffer.allocUnsafe(tailLen);
+    await readExact(fh, tailBuf, tailLen, fileSize - tailLen);
+
+    let eocdPos = -1;
+    for (let i = tailLen - 22; i >= 0; i--) {
+      if (tailBuf.readUInt32LE(i) === 0x06054b50) {
+        const commentLen = tailBuf.readUInt16LE(i + 20);
+        if (i + 22 + commentLen === tailLen) {
+          eocdPos = i;
+          break;
+        }
+      }
+    }
+    if (eocdPos === -1) {
+      throw new Error("Invalid ZIP file: EOCD record not found");
+    }
+
+    const diskNo = tailBuf.readUInt16LE(eocdPos + 4);
+    const cdDisk = tailBuf.readUInt16LE(eocdPos + 6);
+    const totalEntries = tailBuf.readUInt16LE(eocdPos + 10);
+    const cdSize = tailBuf.readUInt32LE(eocdPos + 12);
+    const cdOffset = tailBuf.readUInt32LE(eocdPos + 16);
+
+    if (diskNo !== 0 || cdDisk !== 0) {
+      throw new Error("Unsupported multi-disk ZIP archive");
+    }
+    if (totalEntries === 0xffff || cdSize === 0xffffffff || cdOffset === 0xffffffff) {
+      throw new Error("Unsupported ZIP64 archive");
+    }
+    const cdEnd = cdOffset + cdSize;
+    if (cdEnd > fileSize) {
+      throw new Error("Invalid ZIP file: central directory out of bounds");
+    }
+
+    let entry = null;
+    const cdHeader = Buffer.allocUnsafe(46);
+    let pos = cdOffset;
+    for (let i = 0; i < totalEntries && pos + 46 <= cdEnd; i++) {
+      await readExact(fh, cdHeader, 46, pos);
+      if (cdHeader.readUInt32LE(0) !== 0x02014b50) {
+        throw new Error("Invalid ZIP file: bad central directory header");
+      }
+
+      const flags = cdHeader.readUInt16LE(8);
+      const method = cdHeader.readUInt16LE(10);
+      const crc32 = cdHeader.readUInt32LE(16);
+      const compSize = cdHeader.readUInt32LE(20);
+      const uncompSize = cdHeader.readUInt32LE(24);
+      const nameLen = cdHeader.readUInt16LE(28);
+      const extraLen = cdHeader.readUInt16LE(30);
+      const commentLen = cdHeader.readUInt16LE(32);
+      const localHeaderOffset = cdHeader.readUInt32LE(42);
+
+      if (pos + 46 + nameLen + extraLen + commentLen > cdEnd) {
+        throw new Error("Invalid ZIP file: truncated central directory entry");
+      }
+
+      if (nameLen === targetNameBytes.length) {
+        const nameBuf = Buffer.allocUnsafe(nameLen);
+        await readExact(fh, nameBuf, nameLen, pos + 46);
+        if (nameBuf.equals(targetNameBytes)) {
+          if ((flags & 0x1) !== 0) {
+            throw new Error(`ZIP entry "${targetName}" is encrypted`);
+          }
+          if (
+            compSize === 0xffffffff ||
+            uncompSize === 0xffffffff ||
+            localHeaderOffset === 0xffffffff
+          ) {
+            throw new Error("Unsupported ZIP64 entry");
+          }
+          entry = { method, crc32, compSize, uncompSize, localHeaderOffset };
+          break;
+        }
+      }
+      pos += 46 + nameLen + extraLen + commentLen;
+    }
+
+    if (!entry) {
+      throw new Error(`Entry "${targetName}" not found in ZIP archive`);
+    }
+    if (entry.method !== 0 && entry.method !== 8) {
+      throw new Error(`Unsupported ZIP compression method: ${entry.method}`);
+    }
+
+    if (entry.localHeaderOffset + 30 > fileSize) {
+      throw new Error("Invalid ZIP file: local header out of bounds");
+    }
+    const lfh = Buffer.allocUnsafe(30);
+    await readExact(fh, lfh, 30, entry.localHeaderOffset);
+    if (lfh.readUInt32LE(0) !== 0x04034b50) {
+      throw new Error("Invalid ZIP file: bad local file header");
+    }
+    const lfhNameLen = lfh.readUInt16LE(26);
+    const lfhExtraLen = lfh.readUInt16LE(28);
+    const dataStart = entry.localHeaderOffset + 30 + lfhNameLen + lfhExtraLen;
+
+    if (dataStart + entry.compSize > fileSize) {
+      throw new Error("Invalid ZIP file: compressed data out of bounds");
+    }
+
+    if (entry.compSize === 0) {
+      if (entry.method === 0 && entry.uncompSize === 0 && entry.crc32 === 0) {
+        await fs.writeFile(outputPath, "", { mode: 0o755 });
+        return;
+      }
+      throw new Error("Invalid empty compressed entry");
+    }
+
+    // 复用当前打开的 FileHandle，避免重复 open/close
+    const readStream = fh.createReadStream({
+      start: dataStart,
+      end: dataStart + entry.compSize - 1,
+      autoClose: false,
+      highWaterMark: IO_CHUNK_SIZE,
+    });
+    const writeStream = createWriteStream(outputPath, {
+      mode: 0o755,
+      highWaterMark: IO_CHUNK_SIZE,
+    });
+
+    let actualSize = 0;
+    let actualCrc = 0;
+    const verifier = new Transform({
+      highWaterMark: IO_CHUNK_SIZE,
+      transform(chunk, _, cb) {
+        actualSize += chunk.length;
+        actualCrc = zlib.crc32(chunk, actualCrc);
+        cb(null, chunk);
+      },
+    });
+
+    if (entry.method === 0) {
+      await pipeline(readStream, verifier, writeStream);
+    } else {
+      const inflater = zlib.createInflateRaw({ chunkSize: IO_CHUNK_SIZE });
+      await pipeline(readStream, inflater, verifier, writeStream);
+    }
+
+    if (actualSize !== entry.uncompSize) {
+      throw new Error(`ZIP size mismatch: expected ${entry.uncompSize}, got ${actualSize}`);
+    }
+    if (actualCrc !== entry.crc32) {
+      throw new Error(`ZIP CRC-32 mismatch for ${targetName}`);
+    }
+  } finally {
+    await fh.close();
+  }
+};
+
 const installCoreBinary = async () => {
   if (KEEP_BINARY) {
     const exists = await fs.access(CORE_BIN_PATH).then(() => true, () => false);
@@ -179,10 +358,14 @@ const installCoreBinary = async () => {
 
   try {
     await downloadFile(downloadUrl, archivePath);
-    await execFileAsync("unzip", ["-o", archivePath, "xray", "-d", RUNTIME_DIR], {
-      timeout: 30_000,
-      maxBuffer: 1024 * 1024,
-    });
+    if (await hasUnzipCommand()) {
+      await execFileAsync("unzip", ["-o", archivePath, "xray", "-d", RUNTIME_DIR], {
+        timeout: 30_000,
+        maxBuffer: 1024 * 1024,
+      });
+    } else {
+      await extractZipEntry(archivePath, "xray", extractedPath);
+    }
     await fs.chmod(extractedPath, 0o755);
     await fs.rename(extractedPath, CORE_BIN_PATH);
   } finally {
