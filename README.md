@@ -1,6 +1,6 @@
 # Serv00 部署与保活备忘
 
-> **前置要求**：操作前务必先开启 **`Run your own applications`**。
+> **前置要求**：操作前务必在面板中开启 **`Run your own applications`**。
 
 ## 1. 监控与保活
 
@@ -17,15 +17,21 @@ wget -qO- [https://raw.githubusercontent.com/good-xuan/serv00/refs/heads/main/li
 
 ### 安装 sing-box
 
-项目地址：[frankiejun/serv00-play](https://github.com/frankiejun/serv00-play)
+项目仓库：[frankiejun/serv00-play](https://github.com/frankiejun/serv00-play)
 
 ```bash
 bash <(curl -Ls [https://raw.githubusercontent.com/frankiejun/serv00-play/main/start.sh](https://raw.githubusercontent.com/frankiejun/serv00-play/main/start.sh))
 ```
 
+如果直接运行出现异常，或终端对交互菜单兼容不佳，可改为先下载再执行：
+
+```bash
+curl -Ls [https://raw.githubusercontent.com/frankiejun/serv00-play/main/start.sh](https://raw.githubusercontent.com/frankiejun/serv00-play/main/start.sh) -o start.sh && bash start.sh
+```
+
 ## 3. 环境重置
 
-如果环境或配置弄乱，可使用 [k0baya/X-for-serv00](https://github.com/k0baya/X-for-serv00) 进行重置（执行前建议先备份需要保留的文件与配置）：
+环境或配置弄乱时，可使用 [k0baya/X-for-serv00](https://github.com/k0baya/X-for-serv00) 重置（执行前建议先备份需要保留的文件与配置）：
 
 ```bash
 bash <(curl -Ls [https://raw.githubusercontent.com/k0baya/x-for-serv00/main/reset.sh](https://raw.githubusercontent.com/k0baya/x-for-serv00/main/reset.sh))
@@ -33,7 +39,7 @@ bash <(curl -Ls [https://raw.githubusercontent.com/k0baya/x-for-serv00/main/rese
 
 ## 4. 配置示例参考
 
-| 组件 | 仓库链接 |
+| 组件 | 仓库 |
 | --- | --- |
 | Xray | [XTLS/Xray-examples](https://github.com/XTLS/Xray-examples) |
 | Xray | [chika0801/Xray-examples](https://github.com/chika0801/Xray-examples) |
