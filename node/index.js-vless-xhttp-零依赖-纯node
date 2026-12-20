@@ -524,7 +524,7 @@ const getOrCreateSession = (sessionId, expectedUuidBuf) =>
 
       const sessionId = parts[0];
       const session = getOrCreateSession(sessionId, uuidBuf);
-      if (!session.attachDownlink(res)) {
+      if (session.downlinkRes || session.closed) {
         res.writeHead(409, { "Content-Length": 0, Connection: "close" });
         res.end();
         return;
@@ -536,6 +536,7 @@ const getOrCreateSession = (sessionId, expectedUuidBuf) =>
       });
       res.writeHead(200);
       res.flushHeaders();
+      session.attachDownlink(res);
       return;
     }
 
@@ -565,8 +566,10 @@ const getOrCreateSession = (sessionId, expectedUuidBuf) =>
         res.writeHead(ok ? 200 : 400, { "Content-Length": 0 });
         res.end();
       } catch (err) {
-        res.writeHead(err.statusCode || 400, { "Content-Length": 0 });
-        res.end();
+        if (!res.headersSent && !res.destroyed) {
+          res.writeHead(err.statusCode || 400, { "Content-Length": 0 });
+          res.end();
+        }
       }
       return;
     }
