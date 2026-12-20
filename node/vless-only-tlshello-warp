@@ -1,261 +1,494 @@
-const fs = require('fs/promises');
-const createWriteStream = require('fs').createWriteStream;
-const path  = require('path');
-const { spawn, exec } = require('child_process');
-const os = require('os');
-const crypto = require('crypto');
-const util = require('util');
-const { pipeline } = require('stream/promises'); // 原生流式管道
+"use strict";
 
-const execAsync = util.promisify(exec);
+const fs = require("node:fs/promises");
+const { createWriteStream } = require("node:fs");
+const path = require("node:path");
+const { spawn, execFile } = require("node:child_process");
+const os = require("node:os");
+const crypto = require("node:crypto");
+const { Readable } = require("node:stream");
+const { pipeline } = require("node:stream/promises");
+const { promisify } = require("node:util");
+
+const execFileAsync = promisify(execFile);
 
 // ==============================================================================
 // 1. 核心配置与常量
 // ==============================================================================
 const CONFIG = {
-    PORT: parseInt(process.env.SERVER_PORT || process.env.PORT || 3000),
-    UUID: process.env.UUID || '',
-    LINK_NAME: process.env.LINK_NAME || 'Node',
-    CDN_HOST: process.env.CDN_HOST || 'www.visa.com.sg',
-    SERVER_IP: process.env.SERVER_IP || '127.0.0.1',
-    
-    XRAY_URL: 'https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip',
-    WGCF_URL: 'https://github.com/ViRb3/wgcf/releases/download/v2.2.31/wgcf_2.2.31_linux_amd64',
-    ENABLE_XRAY: process.env.ENABLE_XRAY !== 'false',
-    ENABLE_PQ: process.env.ENABLE_PQ !== 'false',
-    
-    CUSTOM_DOMAIN: process.env.CUSTOM_DOMAIN || '',
-    PERSIST_FILE: path.join(__dirname, '.sys_data')
+  PORT: parseInt(process.env.SERVER_PORT || process.env.PORT || "3000", 10),
+  UUID: process.env.UUID || "",
+  LINK_NAME: process.env.LINK_NAME || "Node",
+  CDN_HOST: process.env.CDN_HOST || "www.visa.com.sg",
+  SERVER_IP: process.env.SERVER_IP || "127.0.0.1",
+
+  XRAY_URL:
+    process.env.XRAY_URL ||
+    `https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-${process.arch === "arm64" ? "arm64-v8a" : "64"}.zip`,
+  USQUE_URL: process.env.USQUE_URL || "", // 留空则自动通过 GitHub API 获取最新 Release 资产
+  ENABLE_XRAY: process.env.ENABLE_XRAY !== "false",
+  ENABLE_PQ: process.env.ENABLE_PQ !== "false",
+
+  // MASQUE (Cloudflare WARP) 参数
+  MASQUE_ALPN: process.env.MASQUE_ALPN || "h2", // 可选 "h2" (TCP) 或 "h3" (QUIC/UDP)
+  MASQUE_PORT: parseInt(process.env.MASQUE_PORT || "443", 10), // 可选 443, 500, 1701, 4443, 4500, 8095, 8443
+  MASQUE_SNI: process.env.MASQUE_SNI || "consumer-masque.cloudflareclient.com",
+  MASQUE_ENDPOINT: process.env.MASQUE_ENDPOINT || "", // 留空则优先使用 usque 返回的 endpoint_h2_v4 / endpoint_v4，兜底 162.159.198.2
+
+  // Hysteria2 参数（HY_HOST 支持域名或 ipv4:port，拆分后端口仅用于分享链接，监听仍使用 HY_PORT）
+  HY_PORT: 0,
+  HY_HOST: "",
+  HY_LINK_PORT: 0,
+  // 手工填写 Hysteria2 连接地址（如 "123.4.1.3:12001" 或 "123.4.1.3"）；留空则使用 CUSTOM_DOMAIN / SERVER_IP
+  MANUAL_HY_HOST: "",
+
+  CUSTOM_DOMAIN: process.env.CUSTOM_DOMAIN || "",
+  PERSIST_FILE: path.join(__dirname, ".sys_data"),
 };
 
-CONFIG.FLOW = CONFIG.ENABLE_PQ ? 'xtls-rprx-vision' : '';
+const parsePort = (raw, fallback, name) => {
+  const value = raw === undefined || raw === "" ? fallback : Number(raw);
+  if (!Number.isInteger(value) || value < 1 || value > 65535) {
+    throw new Error(`Invalid port for ${name}: ${raw}`);
+  }
+  return value;
+};
 
-const randomStr = () => crypto.randomBytes(4).toString('hex');
-const TMP = path.join(__dirname, 'tmp');
+const parseHostAndPort = (raw, defaultPort, name) => {
+  const input = String(raw || "").trim();
+  const idx = input.indexOf(":");
+  if (idx === -1) return { host: input, port: defaultPort };
+  const host = input.slice(0, idx).trim();
+  const port = input.slice(idx + 1).trim();
+  return { host, port: port ? parsePort(port, defaultPort, name) : defaultPort };
+};
+
+CONFIG.HY_PORT = parsePort(process.env.HY_PORT, CONFIG.PORT, "HY_PORT");
+const hyParsed = parseHostAndPort(
+  process.env.HY_HOST || CONFIG.MANUAL_HY_HOST || CONFIG.CUSTOM_DOMAIN || CONFIG.SERVER_IP,
+  CONFIG.HY_PORT,
+  "HY_HOST"
+);
+CONFIG.HY_HOST = hyParsed.host;
+CONFIG.HY_LINK_PORT = hyParsed.port;
+CONFIG.FLOW = CONFIG.ENABLE_PQ ? "xtls-rprx-vision" : "";
+
+const randomStr = () => crypto.randomBytes(4).toString("hex");
+const TMP = path.join(__dirname, "tmp");
 const FILES = {
-    BIN: path.join(TMP, randomStr()),
-    ZIP: path.join(TMP, `${randomStr()}.zip`),
-    CFG: path.join(TMP, 'config.json'),
-    LINKS: path.join(__dirname, 'LINK.txt')
+  BIN: path.join(TMP, randomStr()),
+  ZIP: path.join(TMP, `${randomStr()}.zip`),
+  CFG: path.join(TMP, "config.json"),
+  LINKS: path.join(__dirname, "LINK.txt"),
 };
 
 // 辅助工具
-const exists = async (p) => fs.access(p).then(() => true).catch(() => false);
+const exists = async (p) => fs.access(p).then(() => true, () => false);
 
-// 🌟 [修改点]：改用流式写入（Pipeline），数据直接入盘，不占用 V8 堆内存
-const downloadStream = async (url, dest) => {
-    const res = await fetch(url);
-    if (!res.ok || !res.body) throw new Error(`Download failed: ${res.statusText}`);
-    await pipeline(res.body, createWriteStream(dest));
+const computeCertSha256 = async (xrayBin, certificateLines) => {
+  const pem = Array.isArray(certificateLines)
+    ? certificateLines.join("\n")
+    : String(certificateLines || "");
+  const tmpCertPath = path.join(TMP, `cert_${process.pid}_${Date.now()}.pem`);
+  try {
+    await fs.writeFile(tmpCertPath, pem, { mode: 0o600 });
+    const { stdout } = await execFileAsync(
+      xrayBin,
+      ["tls", "hash", "--cert", tmpCertPath],
+      { encoding: "utf8", timeout: 15_000, maxBuffer: 64 * 1024 }
+    );
+    const match =
+      stdout.match(/\bLeaf\s+SHA256\s*:\s*([0-9a-fA-F:]{64,95})/) ||
+      stdout.match(/\bSHA256\s*:\s*([0-9a-fA-F:]{64,95})/i) ||
+      stdout.match(/\b([0-9a-fA-F]{64})\b/);
+    if (!match?.[1]) {
+      throw new Error(`无法从 xray tls hash 输出解析 SHA256: ${stdout.trim()}`);
+    }
+    return match[1].replace(/:/g, "").toLowerCase();
+  } finally {
+    await fs.rm(tmpCertPath, { force: true }).catch(() => {});
+  }
+};
+
+const toCidr = (ip, prefix) => {
+  const val = String(ip || "").trim();
+  if (!val) return "";
+  return val.includes("/") ? val : `${val}/${prefix}`;
+};
+
+// 流式下载（Pipeline），避免占用 V8 堆内存
+const downloadStream = async (url, dest, timeoutMs = 180_000) => {
+  const signal = AbortSignal.timeout(timeoutMs);
+  const res = await fetch(url, {
+    redirect: "follow",
+    signal,
+    headers: { "User-Agent": "node-xray-masque" },
+  });
+  if (!res.ok || !res.body) {
+    await res.body?.cancel().catch(() => {});
+    throw new Error(`Download failed: ${res.status} ${res.statusText}`);
+  }
+  await pipeline(Readable.fromWeb(res.body), createWriteStream(dest), { signal });
 };
 
 // 持久化状态管理
 const State = {
-    async load() {
-        if (await exists(CONFIG.PERSIST_FILE)) {
-            try { return JSON.parse(await fs.readFile(CONFIG.PERSIST_FILE, 'utf-8')); } catch {}
-        }
+  async load() {
+    if (await exists(CONFIG.PERSIST_FILE)) {
+      try {
+        return JSON.parse(await fs.readFile(CONFIG.PERSIST_FILE, "utf-8"));
+      } catch {
         return {};
-    },
-    async save(data) {
-        const current = await this.load();
-        await fs.writeFile(CONFIG.PERSIST_FILE, JSON.stringify({ ...current, ...data }));
+      }
     }
+    return {};
+  },
+  async save(data) {
+    const current = await this.load();
+    await fs.writeFile(CONFIG.PERSIST_FILE, JSON.stringify({ ...current, ...data }, null, 2), {
+      mode: 0o600,
+    });
+  },
 };
 
-// 异步获取 Cloudflare Warp 密钥
-const getWgcfKeyAsync = async () => {
-    const wgcfTmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'wgcf-'));
-    const wgcfPath = path.join(wgcfTmpDir, 'wgcf');
+// 自动解析 Diniboy1123/usque 最新 Release 下载地址
+const resolveUsqueDownloadUrl = async () => {
+  if (CONFIG.USQUE_URL) return CONFIG.USQUE_URL;
 
-    try {
-        await downloadStream(CONFIG.WGCF_URL, wgcfPath);
-        await fs.chmod(wgcfPath, 0o755);
-        
-        await execAsync('./wgcf register --accept-tos', { cwd: wgcfTmpDir });
-        await execAsync('./wgcf generate', { cwd: wgcfTmpDir });
+  const arch = process.arch === "arm64" ? "arm64" : "amd64";
+  const res = await fetch("https://api.github.com/repos/Diniboy1123/usque/releases/latest", {
+    signal: AbortSignal.timeout(15_000),
+    headers: {
+      "User-Agent": "node-xray-masque",
+      Accept: "application/vnd.github+json",
+    },
+  });
+  if (!res.ok) {
+    throw new Error(`Failed to fetch usque release info: ${res.status} ${res.statusText}`);
+  }
+  const release = await res.json();
+  const asset = (release.assets || []).find(
+    (item) => typeof item.name === "string" && new RegExp(`linux_${arch}\\.zip$`, "i").test(item.name)
+  );
+  if (!asset?.browser_download_url) {
+    throw new Error(`No matching usque linux_${arch}.zip asset found`);
+  }
+  return asset.browser_download_url;
+};
 
-        const conf = await fs.readFile(path.join(wgcfTmpDir, 'wgcf-profile.conf'), 'utf8');
-        return conf.match(/PrivateKey\s*=\s*([^\s]+)/)?.[1] || '';
-    } catch {
-        return '';
-    } finally {
-        await fs.rm(wgcfTmpDir, { recursive: true, force: true }).catch(() => {});
+// 异步使用 usque 注册并提取 Cloudflare WARP MASQUE 凭证
+const getMasqueConfigAsync = async () => {
+  const usqueTmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "usque-"));
+  const zipPath = path.join(usqueTmpDir, "usque.zip");
+  const cfgPath = path.join(usqueTmpDir, "config.json");
+
+  try {
+    const downloadUrl = await resolveUsqueDownloadUrl();
+    await downloadStream(downloadUrl, zipPath);
+    await execFileAsync("unzip", ["-oq", zipPath, "-d", usqueTmpDir], {
+      timeout: 30_000,
+    });
+
+    const { stdout: findOut } = await execFileAsync(
+      "find",
+      [usqueTmpDir, "-type", "f", "-name", "usque"],
+      { encoding: "utf8", timeout: 10_000 }
+    );
+    const usquePath = findOut.trim().split(/\r?\n/)[0];
+    if (!usquePath) {
+      throw new Error("usque binary not found in archive");
     }
+    await fs.chmod(usquePath, 0o755);
+
+    // 非交互式注册并生成 config.json
+    await execFileAsync(usquePath, ["register", "--accept-tos", "-c", cfgPath], {
+      cwd: usqueTmpDir,
+      timeout: 60_000,
+    });
+
+    const raw = JSON.parse(await fs.readFile(cfgPath, "utf8"));
+    const privateKey = String(raw.private_key || "").trim();
+    const publicKey = String(raw.endpoint_pub_key || "").trim();
+    const address = [toCidr(raw.ipv4, 32), toCidr(raw.ipv6, 128)].filter(Boolean);
+    const endpoint =
+      CONFIG.MASQUE_ENDPOINT ||
+      raw.endpoint_h2_v4 ||
+      raw.endpoint_v4 ||
+      "162.159.198.2";
+
+    if (!privateKey || !publicKey || address.length === 0) {
+      throw new Error("Incomplete MASQUE credentials in usque config.json");
+    }
+
+    return {
+      privateKey,
+      publicKey,
+      address,
+      endpoint,
+      port: CONFIG.MASQUE_PORT,
+    };
+  } catch (err) {
+    console.warn(`⚠️ usque register failed: ${err.message}`);
+    return null;
+  } finally {
+    await fs.rm(usqueTmpDir, { recursive: true, force: true }).catch(() => {});
+  }
 };
 
 // ==============================================================================
 // 2. 核心主流程
 // ==============================================================================
 (async () => {
-    // 清理旧文件与目录准备
-    if (await exists(FILES.LINKS)) await fs.unlink(FILES.LINKS).catch(() => {});
-    if (await exists(TMP)) await fs.rm(TMP, { recursive: true, force: true }).catch(() => {});
-    await fs.mkdir(TMP, { recursive: true });
+  if (await exists(FILES.LINKS)) await fs.unlink(FILES.LINKS).catch(() => {});
+  if (await exists(TMP)) await fs.rm(TMP, { recursive: true, force: true }).catch(() => {});
+  await fs.mkdir(TMP, { recursive: true });
 
-    try {
-        const state = await State.load();
-        
-        // 1. 获取/保存 Warp 密钥
-        let wgkey = state.wgkey || '';
-        if (!wgkey) {
-            console.log('⏳ Generating');
-            wgkey = await getWgcfKeyAsync();
-            if (wgkey) {
-                await State.save({ wgkey });
-                console.log('🔑');
-            } else {
-                console.log('⚠️ Failed');
-            }
-        }
+  try {
+    const state = await State.load();
 
-        // 2. 初始化配置参数
-        const uuid = CONFIG.UUID || state.uuid || crypto.randomUUID();
-        const xhttpPath = process.env.XHTTP_PATH || state.xhttp || '/' + randomStr();
-        await State.save({ uuid, xhttp: xhttpPath });
-
-        let keys = state.keys || { 
-            decryption: process.env.VLESS_DECRYPTION || '', 
-            encryption: process.env.VLESS_ENCRYPTION || '' 
-        };
-
-        // 3. 链接生成器
-        const genVlessLink = (host, port, remarks, isDomainLink) => {
-            const link = new URL(`vless://${uuid}@${isDomainLink ? CONFIG.CDN_HOST : host}:${isDomainLink ? 443 : port}`);
-            const params = link.searchParams;
-            params.set('security', 'tls');
-            if (CONFIG.ENABLE_PQ && keys.encryption) params.set('encryption', keys.encryption);
-            if (CONFIG.FLOW) params.set('flow', CONFIG.FLOW);
-            params.set('sni', isDomainLink ? host : CONFIG.CDN_HOST);
-            params.set('fp', 'random');
-            params.set('alpn', 'h2');
-            params.set('type', 'xhttp');
-            params.set('path', xhttpPath);
-            link.hash = remarks;
-            return link.toString();
-        };
-
-        const saveLink = async (content, title = '') => {
-            await fs.appendFile(FILES.LINKS, `\n${title}\n${content}\n`, 'utf-8').catch(() => {});
-        };
-
-        if (CONFIG.ENABLE_XRAY) {
-            // 4. 下载并设置 Xray (采用流式下载)
-            await downloadStream(CONFIG.XRAY_URL, FILES.ZIP);
-            await execAsync(`unzip -o ${FILES.ZIP} -d ${TMP}`);
-            
-            const { stdout: findOut } = await execAsync(`find ${TMP} -type f -name "xray" | head -n 1`);
-            await fs.rename(findOut.trim(), FILES.BIN);
-            await fs.chmod(FILES.BIN, 0o755);
-
-            // 5. 证书设置
-            let certArray = [], keyArray = [];
-            if (state.cert && state.key) {
-                certArray = state.cert.split('\n');
-                keyArray = state.key.split('\n');
-            } else {
-                try {
-                    const { stdout } = await execAsync(`${FILES.BIN} tls cert`, { encoding: 'utf-8' });
-                    const certData = JSON.parse(stdout);
-                    certArray = certData.certificate;
-                    keyArray = certData.key;
-                    await State.save({ cert: certArray.join('\n'), key: keyArray.join('\n') });
-                } catch {}
-            }
-
-            // 6. PQ 密钥生成
-            if (CONFIG.ENABLE_PQ && (!keys.decryption || !keys.encryption)) {
-                try {
-                    const { stdout } = await execAsync(`${FILES.BIN} vlessenc`, { encoding: 'utf-8' });
-                    const match = stdout.match(/ML-KEM-768[\s\S]+?"decryption":\s*"([^"]+)"[\s\S]+?"encryption":\s*"([^"]+)"/);
-                    if (match) {
-                        keys = { decryption: match[1], encryption: match[2] };
-                        await State.save({ keys });
-                    }
-                } catch {}
-            }
-
-            // 7. 构建 Outbounds & Routing
-            const outbounds = [
-                {
-                    protocol: 'freedom',
-                    tag: 'direct',
-                    streamSettings: {
-                        finalmask: { tcp: [{ type: "fragment", settings: { packets: "tlshello", length: "100-200", delay: "10-20", maxSplit: "3-6" } }] },
-                        sockopt: { tcpcongestion: 'bbr', domainStrategy: 'UseIP', happyEyeballs: { tryDelayMs: 250 } }
-                    }
-                },
-                { protocol: 'blackhole', tag: 'block' }
-            ];
-
-            const routingRules = [];
-
-            if (wgkey) {
-                outbounds.push({
-                    protocol: "wireguard",
-                    tag: "warp",
-                    settings: {
-                        secretKey: wgkey,
-                        address: ["172.16.0.2/32"],
-                        peers: [{
-                            endpoint: "162.159.192.1:2408",
-                            publicKey: "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo="
-                        }]
-                    }
-                });
-
-                routingRules.push(
-                    { outboundTag: "warp", domain: ["google.com"] },
-                    { outboundTag: "direct", network: "tcp,udp" }
-                );
-            }
-
-            // 8. 写入 Xray 完整配置
-            await fs.writeFile(FILES.CFG, JSON.stringify({
-                log: { loglevel: 'none' },
-                inbounds: [{
-                    port: CONFIG.PORT,
-                    protocol: 'vless',
-                    settings: {
-                        clients: [{ id: uuid, flow: CONFIG.FLOW }],
-                        decryption: (CONFIG.ENABLE_PQ && keys.decryption) ? keys.decryption : "none"
-                    },
-                    streamSettings: {
-                        sockopt: { trustedXForwardedFor: ["CF-Connecting-IP", "X-Real-IP"], tcpcongestion: "bbr" },
-                        network: "xhttp",
-                        security: "tls",
-                        tlsSettings: { minVersion: "1.3", certificates: [{ certificate: certArray, key: keyArray }] },
-                        xhttpSettings: { path: xhttpPath }
-                    }
-                }],
-                dns: { servers: ["https+local://1.1.1.1/dns-query", "localhost"] },
-                outbounds,
-                routing: { domainStrategy: "AsIs", rules: routingRules }
-            }));
-
-            // 启动守护进程
-            spawn(FILES.BIN, ['-c', FILES.CFG], { stdio: 'ignore', env: process.env })
-                .on('exit', () => process.exit(1));
-
-            // 保存链接
-            if (CONFIG.SERVER_IP) {
-                await saveLink(genVlessLink(CONFIG.SERVER_IP, CONFIG.PORT, `${CONFIG.LINK_NAME}-Direct`, false), 'Direct IP');
-            }
-            if (CONFIG.CUSTOM_DOMAIN) {
-                await saveLink(genVlessLink(CONFIG.CUSTOM_DOMAIN, 443, CONFIG.LINK_NAME, true), 'Custom Domain');
-            }
-        }
-
-        console.log('✅ Initialized Async Stream Mode.');
-    } catch (e) {
-        console.error(e);
-        process.exit(1);
+    // 1. 获取/复用 MASQUE 凭证
+    let masque = state.masque || null;
+    if (!masque?.privateKey || !masque?.publicKey || !Array.isArray(masque?.address) || !masque.address.length) {
+      console.log("⏳ Registering WARP MASQUE...");
+      masque = await getMasqueConfigAsync();
+      if (masque) {
+        await State.save({ masque });
+        console.log("🔑 MASQUE ready");
+      } else {
+        console.log("⚠️ MASQUE Failed");
+      }
     }
 
-    // 延迟清理临时文件
-    setTimeout(async () => {
-        if (await exists(TMP)) await fs.rm(TMP, { recursive: true, force: true }).catch(() => {});
-    }, 20000);
+    // 2. 初始化配置参数
+    const uuid = CONFIG.UUID || state.uuid || crypto.randomUUID();
+    const hyAuth = process.env.HY_AUTH || state.hyAuth || uuid;
+    const xhttpPath = process.env.XHTTP_PATH || state.xhttp || `/${randomStr()}`;
+    await State.save({ uuid, hyAuth, xhttp: xhttpPath });
 
-    setInterval(() => console.log('💓 Heartbeat', new Date().toISOString()), 3600000);
+    let keys = state.keys || {
+      decryption: process.env.VLESS_DECRYPTION || "",
+      encryption: process.env.VLESS_ENCRYPTION || "",
+    };
+
+    // 3. 链接生成器
+    const genVlessLink = (host, port, remarks, isDomainLink) => {
+      const link = new URL(
+        `vless://${uuid}@${isDomainLink ? CONFIG.CDN_HOST : host}:${isDomainLink ? 443 : port}`
+      );
+      const params = link.searchParams;
+      params.set("security", "tls");
+      if (CONFIG.ENABLE_PQ && keys.encryption) params.set("encryption", keys.encryption);
+      if (CONFIG.FLOW) params.set("flow", CONFIG.FLOW);
+      params.set("sni", isDomainLink ? host : CONFIG.CDN_HOST);
+      params.set("fp", "random");
+      params.set("alpn", "h2");
+      params.set("type", "xhttp");
+      params.set("path", xhttpPath);
+      link.hash = encodeURIComponent(remarks);
+      return link.toString();
+    };
+
+    const hySni = CONFIG.CUSTOM_DOMAIN || CONFIG.CDN_HOST;
+    const genHy2Link = (certSha256) => {
+      const link = new URL(
+        `hysteria2://${encodeURIComponent(hyAuth)}@${CONFIG.HY_HOST}:${CONFIG.HY_LINK_PORT}`
+      );
+      const params = link.searchParams;
+      if (hySni) params.set("sni", hySni);
+      params.set("alpn", "h3");
+      if (certSha256) params.set("pinSHA256", certSha256);
+      link.hash = encodeURIComponent(`${CONFIG.LINK_NAME}-HY2`);
+      return link.toString();
+    };
+
+    const saveLink = async (content, title = "") => {
+      await fs.appendFile(FILES.LINKS, `\n${title}\n${content}\n`, "utf-8").catch(() => {});
+    };
+
+    if (CONFIG.ENABLE_XRAY) {
+      // 4. 下载并设置 Xray（流式下载）
+      await downloadStream(CONFIG.XRAY_URL, FILES.ZIP);
+      await execFileAsync("unzip", ["-oq", FILES.ZIP, "-d", TMP], { timeout: 30_000 });
+
+      const { stdout: findOut } = await execFileAsync(
+        "find",
+        [TMP, "-type", "f", "-name", "xray"],
+        { encoding: "utf8", timeout: 10_000 }
+      );
+      const xrayPath = findOut.trim().split(/\r?\n/)[0];
+      if (!xrayPath) throw new Error("xray binary not found in archive");
+      await fs.rename(xrayPath, FILES.BIN);
+      await fs.chmod(FILES.BIN, 0o755);
+
+      // 5. 证书设置与指纹缓存
+      let certArray = [];
+      let keyArray = [];
+      let certRegenerated = false;
+      if (state.cert && state.key) {
+        certArray = state.cert.split("\n");
+        keyArray = state.key.split("\n");
+      } else {
+        try {
+          const certArgs = hySni ? ["tls", "cert", `-domain=${hySni}`] : ["tls", "cert"];
+          const { stdout } = await execFileAsync(FILES.BIN, certArgs, { encoding: "utf-8" });
+          const certData = JSON.parse(stdout);
+          certArray = certData.certificate;
+          keyArray = certData.key;
+          certRegenerated = true;
+          await State.save({ cert: certArray.join("\n"), key: keyArray.join("\n") });
+        } catch {}
+      }
+
+      let certSha256 = !certRegenerated && state.certSha256 ? state.certSha256 : "";
+      if (!certSha256 && certArray.length > 0) {
+        try {
+          certSha256 = await computeCertSha256(FILES.BIN, certArray);
+          await State.save({ certSha256 });
+        } catch {}
+      }
+
+      // 6. PQ 密钥生成
+      if (CONFIG.ENABLE_PQ && (!keys.decryption || !keys.encryption)) {
+        try {
+          const { stdout } = await execFileAsync(FILES.BIN, ["vlessenc"], { encoding: "utf-8" });
+          const match = stdout.match(
+            /ML-KEM-768[\s\S]+?"decryption":\s*"([^"]+)"[\s\S]+?"encryption":\s*"([^"]+)"/
+          );
+          if (match) {
+            keys = { decryption: match[1], encryption: match[2] };
+            await State.save({ keys });
+          }
+        } catch {}
+      }
+
+      // 7. 构建 Outbounds & Routing（使用 MASQUE 接入 WARP）
+      const outbounds = [
+        {
+          protocol: "freedom",
+          tag: "direct",
+          streamSettings: {
+            finalmask: {
+              tcp: [
+                {
+                  type: "fragment",
+                  settings: { packets: "tlshello", length: "100-200", delay: "10-20", maxSplit: "3-6" },
+                },
+              ],
+            },
+            sockopt: { tcpcongestion: "bbr", domainStrategy: "UseIP", happyEyeballs: { tryDelayMs: 250 } },
+          },
+        },
+        { protocol: "blackhole", tag: "block" },
+      ];
+
+      const routingRules = [];
+
+      if (masque) {
+        outbounds.push({
+          protocol: "masque",
+          tag: "warp",
+          settings: {
+            address: CONFIG.MASQUE_ENDPOINT || masque.endpoint || "162.159.198.2",
+            port: CONFIG.MASQUE_PORT || masque.port || 443,
+          },
+          streamSettings: {
+            method: "masque",
+            masqueSettings: {
+              warp: {
+                privateKey: masque.privateKey,
+                publicKey: masque.publicKey,
+                address: masque.address,
+              },
+            },
+            security: "tls",
+            tlsSettings: {
+              serverName: CONFIG.MASQUE_SNI,
+              alpn: [CONFIG.MASQUE_ALPN],
+            },
+          },
+        });
+
+        routingRules.push(
+          { outboundTag: "warp", domain: ["google.com"] },
+          { outboundTag: "direct", network: "tcp,udp" }
+        );
+      }
+
+      // 8. 写入 Xray 完整配置（需要 Xray-core v26.10.21+ 支持 MASQUE 出站）
+      await fs.writeFile(
+        FILES.CFG,
+        JSON.stringify({
+          log: { loglevel: "none" },
+          inbounds: [
+            {
+              port: CONFIG.PORT,
+              protocol: "vless",
+              settings: {
+                clients: [{ id: uuid, flow: CONFIG.FLOW }],
+                decryption: CONFIG.ENABLE_PQ && keys.decryption ? keys.decryption : "none",
+              },
+              streamSettings: {
+                sockopt: { trustedXForwardedFor: ["CF-Connecting-IP", "X-Real-IP"], tcpcongestion: "bbr" },
+                network: "xhttp",
+                security: "tls",
+                tlsSettings: { minVersion: "1.3", certificates: [{ certificate: certArray, key: keyArray }] },
+                xhttpSettings: { path: xhttpPath },
+              },
+            },
+            {
+              port: CONFIG.HY_PORT,
+              protocol: "hysteria",
+              settings: {
+                version: 2,
+                clients: [{ auth: hyAuth }],
+              },
+              streamSettings: {
+                network: "hysteria",
+                hysteriaSettings: {
+                  version: 2,
+                },
+                security: "tls",
+                tlsSettings: {
+                  alpn: ["h3"],
+                  certificates: [{ certificate: certArray, key: keyArray }],
+                },
+              },
+            },
+          ],
+          dns: { servers: ["https+local://1.1.1.1/dns-query", "localhost"] },
+          outbounds,
+          routing: { domainStrategy: "AsIs", rules: routingRules },
+        }),
+        { mode: 0o600 }
+      );
+
+      // 启动守护进程
+      spawn(FILES.BIN, ["run", "-c", FILES.CFG], { stdio: "ignore", env: process.env }).on("exit", () =>
+        process.exit(1)
+      );
+
+      // 保存链接
+      if (CONFIG.SERVER_IP) {
+        await saveLink(genVlessLink(CONFIG.SERVER_IP, CONFIG.PORT, `${CONFIG.LINK_NAME}-Direct`, false), "Direct IP");
+      }
+      if (CONFIG.CUSTOM_DOMAIN) {
+        await saveLink(genVlessLink(CONFIG.CUSTOM_DOMAIN, 443, CONFIG.LINK_NAME, true), "Custom Domain");
+      }
+      if (CONFIG.HY_HOST) {
+        await saveLink(genHy2Link(certSha256), "Hysteria2");
+      }
+    }
+
+    console.log("✅ Initialized Async Stream Mode.");
+  } catch (e) {
+    console.error(e);
+    process.exit(1);
+  }
+
+  // 延迟清理临时文件
+  setTimeout(async () => {
+    if (await exists(TMP)) await fs.rm(TMP, { recursive: true, force: true }).catch(() => {});
+  }, 20_000);
+
+  setInterval(() => console.log("💓 Heartbeat", new Date().toISOString()), 3_600_000);
 })();
