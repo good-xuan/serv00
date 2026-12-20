@@ -3,14 +3,14 @@
 const fs = require("node:fs/promises");
 const { createWriteStream, constants: fsConstants } = require("node:fs");
 const { createServer } = require("node:http");
-const https = require("node:https");
 const { once } = require("node:events");
 const path = require("node:path");
 const { spawn, execFile } = require("node:child_process");
 const crypto = require("node:crypto");
 const zlib = require("node:zlib");
-const { Transform } = require("node:stream");
+const { Readable, Transform } = require("node:stream");
 const { pipeline } = require("node:stream/promises");
+const { setTimeout: delay } = require("node:timers/promises");
 const { promisify } = require("node:util");
 
 const execFileAsync = promisify(execFile);
@@ -26,23 +26,61 @@ const parsePort = (raw, fallback, name) => {
   return value;
 };
 
+const parsePositiveInt = (raw, fallback, name) => {
+  const value = raw === undefined || raw === "" ? fallback : Number(raw);
+  if (!Number.isInteger(value) || value < 1) {
+    throw new Error(`Invalid positive integer for ${name}: ${raw}`);
+  }
+  return value;
+};
+
 const SERVER_PORT = parsePort(process.env.SERVER_PORT || process.env.PORT, 3000, "SERVER_PORT");
 if (SERVER_PORT + 2 > 65535) {
   throw new Error(`SERVER_PORT (${SERVER_PORT}) too high; needs +1 and +2 ports.`);
 }
+const parseHostAndPort = (raw, defaultPort, name) => {
+  const input = String(raw || "").trim();
+  // [ipv6]:port 或 [ipv6]
+  const bracketMatch = input.match(/^\[([^\]]+)\](?::(\d+))?$/);
+  if (bracketMatch) {
+    return {
+      host: bracketMatch[1],
+      port: bracketMatch[2] ? parsePort(bracketMatch[2], defaultPort, name) : defaultPort,
+    };
+  }
+  // host:port 或 ipv4:port（恰好一个冒号且后面是纯数字）
+  const singleColon = input.match(/^([^:]+):(\d+)$/);
+  if (singleColon) {
+    return {
+      host: singleColon[1],
+      port: parsePort(singleColon[2], defaultPort, name),
+    };
+  }
+  // 纯域名、IPv4 或不带括号的 IPv6
+  return { host: input, port: defaultPort };
+};
+
 const HY_PORT = parsePort(process.env.HY_PORT, SERVER_PORT, "HY_PORT"); // Hysteria2 使用 UDP，默认可与 TCP 端口共用
 const NODE_REMARK = process.env.LINK_NAME || "Node";
 const CDN_HOST = process.env.CDN_HOST || "www.visa.com.sg";
 const CUSTOM_DOMAIN = process.env.CUSTOM_DOMAIN || "www.visa.com.sg";
-const HY_HOST = process.env.HY_HOST || CUSTOM_DOMAIN; // Hysteria2 走 UDP，默认直连域名/IP
+// 手工填写 Hysteria2 连接地址（如 "123.4.1.3:12001" 或 "[2001:db8::1]:12001"）；留空则使用 CUSTOM_DOMAIN
+const MANUAL_HY_HOST = "";
+
+const { host: HY_HOST, port: HY_LINK_PORT } = parseHostAndPort(
+  process.env.HY_HOST || MANUAL_HY_HOST || CUSTOM_DOMAIN,
+  HY_PORT,
+  "HY_HOST"
+); // Hysteria2 走 UDP，支持 host / ip:port / [ipv6]:port（拆分后端口仅用于分享链接，监听仍使用 HY_PORT）
 const ENABLE_PQ = process.env.ENABLE_PQ !== "false";
 const VLESS_FLOW = ENABLE_PQ ? "xtls-rprx-vision" : "";
 
 // 更新、低内存与运行控制参数
 const CHECK_UPDATE = process.env.CHECK_UPDATE !== "false";
 const FORCE_UPDATE = process.env.FORCE_UPDATE === "true";
+const KEEP_BINARY = process.env.KEEP_BINARY === "true";
 const AUTO_RESTART = process.env.AUTO_RESTART === "true";
-const MAX_RESTARTS = Number(process.env.MAX_RESTARTS || 5);
+const MAX_RESTARTS = parsePositiveInt(process.env.MAX_RESTARTS, 5, "MAX_RESTARTS");
 const CORE_GOGC = process.env.CORE_GOGC || "50";
 const CORE_GOMEMLIMIT = process.env.CORE_GOMEMLIMIT || "";
 
@@ -65,6 +103,31 @@ const toPemLines = (value) => {
     return value.trim().split(/\r?\n/);
   }
   return null;
+};
+
+const computeCertSha256 = async (certificateLines) => {
+  const pem = Array.isArray(certificateLines)
+    ? certificateLines.join("\n")
+    : String(certificateLines || "");
+  const tmpCertPath = path.join(RUNTIME_DIR, `cert_${process.pid}_${Date.now()}.pem`);
+  try {
+    await fs.writeFile(tmpCertPath, pem, { mode: 0o600 });
+    const { stdout } = await execFileAsync(
+      CORE_BIN_PATH,
+      ["tls", "hash", "--cert", tmpCertPath],
+      { encoding: "utf8", timeout: 15_000, maxBuffer: 64 * 1024 }
+    );
+    const match =
+      stdout.match(/\bLeaf\s+SHA256\s*:\s*([0-9a-fA-F:]{64,95})/) ||
+      stdout.match(/\bSHA256\s*:\s*([0-9a-fA-F:]{64,95})/i) ||
+      stdout.match(/\b([0-9a-fA-F]{64})\b/);
+    if (!match?.[1]) {
+      throw new Error(`无法从 xray tls hash 输出解析 SHA256: ${stdout.trim()}`);
+    }
+    return match[1].replace(/:/g, "").toLowerCase();
+  } finally {
+    await fs.rm(tmpCertPath, { force: true }).catch(() => {});
+  }
 };
 
 const fileExistsExecutable = async (filePath) => {
@@ -143,73 +206,83 @@ const getLocalCoreVersion = async () => {
   }
 };
 
-const getLatestCoreVersion = (timeoutMs = 10_000) =>
-  new Promise((resolve, reject) => {
-    const req = https.request(
-      "https://github.com/XTLS/Xray-core/releases/latest",
-      {
-        method: "HEAD",
-        agent: false,
-        signal: AbortSignal.timeout(timeoutMs),
-        headers: { "User-Agent": "node-xray-launcher" },
-      },
-      (res) => {
-        res.resume();
-        const location = res.headers.location || "";
-        const match = location.match(/\/releases\/tag\/([^/?#]+)/);
-        if (match) {
-          resolve(normalizeVer(decodeURIComponent(match[1])));
-        } else {
-          reject(new Error(`Unable to parse latest version (status=${res.statusCode})`));
-        }
-      }
-    );
-    req.on("error", reject);
-    req.end();
+const getLatestCoreVersion = async (timeoutMs = 10_000) => {
+  const res = await fetch("https://github.com/XTLS/Xray-core/releases/latest", {
+    method: "HEAD",
+    redirect: "manual",
+    signal: AbortSignal.timeout(timeoutMs),
+    headers: { "User-Agent": "node-xray-launcher" },
+  });
+  const location = res.headers.get("location") || "";
+  const match = location.match(/\/releases\/tag\/([^/?#]+)/);
+  if (match) {
+    return normalizeVer(decodeURIComponent(match[1]));
+  }
+  throw new Error(`Unable to parse latest version (status=${res.status})`);
+};
+
+const DOWNLOAD_TIMEOUT_MS = parsePositiveInt(
+  process.env.DOWNLOAD_TIMEOUT_MS,
+  180_000,
+  "DOWNLOAD_TIMEOUT_MS"
+);
+
+const createFatalError = (message) => {
+  const err = new Error(message);
+  err.noRetry = true;
+  return err;
+};
+
+const downloadFileOnce = async (initialUrl, destPath, { timeoutMs = DOWNLOAD_TIMEOUT_MS } = {}) => {
+  const signal = AbortSignal.timeout(timeoutMs);
+  const res = await fetch(initialUrl, {
+    redirect: "follow",
+    signal,
+    headers: { "User-Agent": "node-xray-launcher" },
   });
 
-const downloadFile = async (initialUrl, destPath, { maxRedirects = 5, timeoutMs = 60_000 } = {}) => {
-  const signal = AbortSignal.timeout(timeoutMs);
-  let currentUrl = new URL(initialUrl);
-
-  for (let redirects = 0; redirects <= maxRedirects; redirects++) {
-    const res = await new Promise((resolve, reject) => {
-      const req = https.get(
-        currentUrl,
-        {
-          agent: false,
-          signal,
-          headers: { "User-Agent": "node-xray-launcher" },
-        },
-        resolve
-      );
-      req.on("error", reject);
-    });
-
-    const status = res.statusCode ?? 0;
-    if (status >= 300 && status < 400 && res.headers.location) {
-      res.resume();
-      currentUrl = new URL(res.headers.location, currentUrl);
-      if (currentUrl.protocol !== "https:") {
-        throw new Error(`Refusing non-HTTPS redirect: ${currentUrl.protocol}`);
-      }
-      continue;
-    }
-
-    if (status < 200 || status >= 300) {
-      res.resume();
-      throw new Error(`Download failed: ${status} ${res.statusMessage || ""}`.trim());
-    }
-
-    await pipeline(
-      res,
-      createWriteStream(destPath, { mode: 0o600, highWaterMark: IO_CHUNK_SIZE }),
-      { signal }
-    );
-    return;
+  if (res.url && !res.url.startsWith("https://")) {
+    await res.body?.cancel().catch(() => {});
+    throw createFatalError(`Refusing non-HTTPS redirect: ${res.url}`);
   }
 
-  throw new Error(`Too many redirects while downloading ${initialUrl}`);
+  if (!res.ok) {
+    await res.body?.cancel().catch(() => {});
+    const message = `Download failed: ${res.status} ${res.statusText || ""}`.trim();
+    throw res.status >= 400 && res.status < 500
+      ? createFatalError(message)
+      : new Error(message);
+  }
+
+  if (!res.body) {
+    throw new Error("Download failed: empty response body");
+  }
+
+  await pipeline(
+    Readable.fromWeb(res.body),
+    createWriteStream(destPath, { mode: 0o600, highWaterMark: IO_CHUNK_SIZE }),
+    { signal }
+  );
+};
+
+const downloadFile = async (initialUrl, destPath, { retries = 3, baseDelayMs = 2_000, ...opts } = {}) => {
+  let lastErr;
+  for (let attempt = 1; attempt <= retries; attempt++) {
+    try {
+      await downloadFileOnce(initialUrl, destPath, opts);
+      return;
+    } catch (err) {
+      lastErr = err;
+      await fs.rm(destPath, { force: true }).catch(() => {});
+      if (err.noRetry || attempt >= retries) {
+        throw err;
+      }
+      const waitMs = baseDelayMs * 2 ** (attempt - 1);
+      console.warn(`[warn] 下载中断 (${err.message})，${waitMs / 1000} 秒后重试...`);
+      await delay(waitMs);
+    }
+  }
+  throw lastErr;
 };
 
 const readExact = async (fh, buffer, length, position) => {
@@ -514,6 +587,7 @@ const resolveNodeCredentials = async () => {
 
   // 生成或复用 TLS 证书
   let tlsCert = savedState.tlsCert;
+  let certRegenerated = false;
   if (!tlsCert?.certificate || !tlsCert?.key || savedState.certDomain !== CUSTOM_DOMAIN) {
     try {
       const { stdout } = await execFileAsync(
@@ -528,10 +602,16 @@ const resolveNodeCredentials = async () => {
         throw new Error("certificate 或 key 字段为空");
       }
       tlsCert = { certificate, key };
+      certRegenerated = true;
     } catch (err) {
       throw new Error(`Failed to generate tls cert: ${err.message}`);
     }
   }
+
+  const certSha256 =
+    !certRegenerated && savedState.certSha256
+      ? savedState.certSha256
+      : await computeCertSha256(tlsCert.certificate);
 
   const nextState = {
     ...savedState,
@@ -541,6 +621,7 @@ const resolveNodeCredentials = async () => {
     keys: pqKeys,
     certDomain: CUSTOM_DOMAIN,
     tlsCert,
+    certSha256,
   };
   await writeFileAtomic(
     STATE_FILE_PATH,
@@ -548,7 +629,7 @@ const resolveNodeCredentials = async () => {
     0o600
   );
 
-  return { uuid, hyAuth, xhttpPath, pqKeys, tlsCert };
+  return { uuid, hyAuth, xhttpPath, pqKeys, tlsCert, certSha256 };
 };
 
 // ---------- 构建原始 Xray 配置与分享链接 ----------
@@ -625,7 +706,7 @@ const buildCoreConfig = ({ uuid, hyAuth, xhttpPath, pqKeys, tlsCert }, subPath) 
   };
 };
 
-const buildShareLinks = ({ uuid, hyAuth, xhttpPath, pqKeys }) => {
+const buildShareLinks = ({ uuid, hyAuth, xhttpPath, pqKeys, certSha256 }) => {
   const hasPqPair = ENABLE_PQ && Boolean(pqKeys.decryption && pqKeys.encryption);
 
   const vlessUrl = new URL(`vless://${uuid}@${formatUrlHost(CDN_HOST)}:443`);
@@ -641,12 +722,14 @@ const buildShareLinks = ({ uuid, hyAuth, xhttpPath, pqKeys }) => {
   vlessParams.set("path", xhttpPath);
   vlessUrl.hash = encodeURIComponent(NODE_REMARK);
 
-  const hyUrl = new URL(`hysteria2://${encodeURIComponent(hyAuth)}@${formatUrlHost(HY_HOST)}:${HY_PORT}`);
+  const hyUrl = new URL(`hysteria2://${encodeURIComponent(hyAuth)}@${formatUrlHost(HY_HOST)}:${HY_LINK_PORT}`);
   const hyParams = hyUrl.searchParams;
 
   hyParams.set("sni", CUSTOM_DOMAIN);
   hyParams.set("alpn", "h3");
-  hyParams.set("insecure", "1");
+  if (certSha256) {
+    hyParams.set("pinSHA256", certSha256);
+  }
   hyUrl.hash = encodeURIComponent(`${NODE_REMARK}-HY2`);
 
   return `${vlessUrl.toString()}\n${hyUrl.toString()}\n`;
@@ -804,7 +887,9 @@ const spawnCoreWithStdin = (configJson) => {
     const launchCore = () => {
       cancelCoreBinCleanup?.();
       coreProcess = spawnCoreWithStdin(configJson);
-      cancelCoreBinCleanup = scheduleRemoveBinary(coreProcess, CORE_BIN_PATH);
+      cancelCoreBinCleanup = KEEP_BINARY
+        ? null
+        : scheduleRemoveBinary(coreProcess, CORE_BIN_PATH);
       if (!AUTO_RESTART) {
         configJson = null;
       }
