@@ -1,0 +1,496 @@
+"use strict";
+
+const fs = require("node:fs/promises");
+const http = require("node:http");
+const net = require("node:net");
+const dgram = require("node:dgram");
+const crypto = require("node:crypto");
+const path = require("node:path");
+
+// ---------- 环境变量配置 ----------
+const parsePort = (raw, fallback, name) => {
+  const value = raw === undefined || raw === "" ? fallback : Number(raw);
+  if (!Number.isInteger(value) || value < 1 || value > 65535) {
+    throw new Error(`Invalid port for ${name}: ${raw}`);
+  }
+  return value;
+};
+
+const parsePositiveInt = (raw, fallback, name) => {
+  const value = raw === undefined || raw === "" ? fallback : Number(raw);
+  if (!Number.isInteger(value) || value < 1) {
+    throw new Error(`Invalid positive integer for ${name}: ${raw}`);
+  }
+  return value;
+};
+
+const normalizeBasePath = (raw) => {
+  const s = String(raw || "/").trim().split("?", 1)[0];
+  const withLead = s.startsWith("/") ? s : `/${s}`;
+  return withLead.replace(/\/+$/, "") || "";
+};
+
+const SERVER_PORT = parsePort(process.env.SERVER_PORT || process.env.PORT, 3000, "SERVER_PORT");
+const NODE_REMARK = process.env.LINK_NAME || "Node-XHTTP";
+const CDN_HOST = process.env.CDN_HOST || "www.visa.com.sg";
+const CUSTOM_DOMAIN = process.env.CUSTOM_DOMAIN || CDN_HOST;
+const MAX_EACH_POST_BYTES = parsePositiveInt(
+  process.env.SC_MAX_EACH_POST_BYTES,
+  1_000_000,
+  "SC_MAX_EACH_POST_BYTES"
+);
+const MAX_BUFFERED_POSTS = parsePositiveInt(
+  process.env.SC_MAX_BUFFERED_POSTS,
+  30,
+  "SC_MAX_BUFFERED_POSTS"
+);
+const SESSION_CORRELATE_TIMEOUT_MS = 30_000;
+const SESSION_IDLE_TIMEOUT_MS = 120_000;
+const VLESS_RESPONSE_HEADER = Buffer.from([0x00, 0x00]);
+
+const STATE_FILE_PATH = path.join(__dirname, ".sys_data");
+const SHARE_LINK_PATH = path.join(__dirname, "LINK.txt");
+
+// ---------- 持久化与工具 ----------
+const writeFileAtomic = async (filePath, content, mode = 0o600) => {
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  try {
+    await fs.writeFile(tmpPath, content, { mode });
+    await fs.rename(tmpPath, filePath);
+  } catch (err) {
+    await fs.rm(tmpPath, { force: true }).catch(() => {});
+    throw err;
+  }
+};
+
+const randomPadding = (min = 100, max = 1000) =>
+  "X".repeat(crypto.randomInt(min, max + 1));
+
+const loadCredentials = async () => {
+  let state = {};
+  try {
+    state = JSON.parse(await fs.readFile(STATE_FILE_PATH, "utf8"));
+  } catch {}
+
+  const uuid = (process.env.UUID || state.uuid || crypto.randomUUID()).trim().toLowerCase();
+  const rawPath = process.env.XHTTP_PATH || state.xhttpPath || `/${crypto.randomBytes(4).toString("hex")}`;
+  const xhttpPath = normalizeBasePath(rawPath) || `/${crypto.randomBytes(4).toString("hex")}`;
+
+  if (state.uuid !== uuid || state.xhttpPath !== xhttpPath) {
+    await writeFileAtomic(
+      STATE_FILE_PATH,
+      `${JSON.stringify({ ...state, uuid, xhttpPath }, null, 2)}\n`,
+      0o600
+    );
+  }
+
+  const uuidHex = uuid.replace(/-/g, "");
+  if (!/^[0-9a-f]{32}$/.test(uuidHex)) {
+    throw new Error(`Invalid UUID: ${uuid}`);
+  }
+  return { uuid, uuidBuf: Buffer.from(uuidHex, "hex"), xhttpPath };
+};
+
+const buildXhttpLink = (uuid, xhttpPath) => {
+  const url = new URL(`vless://${uuid}@${CDN_HOST}:443`);
+  const params = url.searchParams;
+  params.set("encryption", "none");
+  params.set("security", "tls");
+  params.set("sni", CUSTOM_DOMAIN);
+  params.set("fp", "random");
+  params.set("alpn", "h2");
+  params.set("type", "xhttp");
+  params.set("mode", "packet-up");
+  params.set("path", xhttpPath);
+  url.hash = encodeURIComponent(NODE_REMARK);
+  return `${url.toString()}\n`;
+};
+
+const readRequestBody = (req, maxBytes) =>
+  new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    let done = false;
+
+    const fail = (err) => {
+      if (done) return;
+      done = true;
+      reject(err);
+    };
+
+    req.on("data", (chunk) => {
+      if (done) return;
+      total += chunk.length;
+      if (total > maxBytes) {
+        req.resume();
+        const err = new Error("POST body too large");
+        err.statusCode = 413;
+        fail(err);
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => {
+      if (done) return;
+      done = true;
+      resolve(chunks.length === 1 ? chunks[0] : Buffer.concat(chunks));
+    });
+    req.on("error", fail);
+    req.on("aborted", () => fail(new Error("Request aborted")));
+  });
+
+const setCommonHeaders = (res, extra = {}) => {
+  res.setHeader("Access-Control-Allow-Origin", "*");
+  res.setHeader("Access-Control-Allow-Methods", "GET, POST");
+  res.setHeader("Cache-Control", "no-store");
+  res.setHeader("X-Padding", randomPadding());
+  for (const [k, v] of Object.entries(extra)) {
+    res.setHeader(k, v);
+  }
+};
+
+// ---------- VLESS v0 协议头解析（无 Encryption） ----------
+const parseVlessHeader = (chunk, expectedUuidBuf) => {
+  if (chunk.length < 24) return { needMore: true };
+  if (chunk[0] !== 0) return { error: `Unsupported VLESS version: ${chunk[0]}` };
+
+  const clientUuid = chunk.subarray(1, 17);
+  if (!crypto.timingSafeEqual(clientUuid, expectedUuidBuf)) {
+    return { error: "Invalid UUID" };
+  }
+
+  const addonsLen = chunk[17];
+  let offset = 18 + addonsLen;
+  if (chunk.length < offset + 4) return { needMore: true };
+
+  const cmd = chunk[offset]; // 1 = TCP, 2 = UDP
+  offset += 1;
+  const port = chunk.readUInt16BE(offset);
+  offset += 2;
+  const addrType = chunk[offset];
+  offset += 1;
+
+  let host = "";
+  if (addrType === 1) {
+    if (chunk.length < offset + 4) return { needMore: true };
+    host = `${chunk[offset]}.${chunk[offset + 1]}.${chunk[offset + 2]}.${chunk[offset + 3]}`;
+    offset += 4;
+  } else if (addrType === 2) {
+    if (chunk.length < offset + 1) return { needMore: true };
+    const domainLen = chunk[offset];
+    offset += 1;
+    if (chunk.length < offset + domainLen) return { needMore: true };
+    host = chunk.subarray(offset, offset + domainLen).toString("utf8");
+    offset += domainLen;
+  } else if (addrType === 3) {
+    if (chunk.length < offset + 16) return { needMore: true };
+    const parts = [];
+    for (let i = 0; i < 16; i += 2) {
+      parts.push(chunk.readUInt16BE(offset + i).toString(16));
+    }
+    host = parts.join(":");
+    offset += 16;
+  } else {
+    return { error: `Unsupported address type: ${addrType}` };
+  }
+
+  if (cmd !== 1 && cmd !== 2) {
+    return { error: `Unsupported command: ${cmd}` };
+  }
+
+  return { cmd, host, port, addrType, rawData: chunk.subarray(offset) };
+};
+
+// ---------- XHTTP packet-up 会话管理 ----------
+const sessions = new Map();
+
+const createSession = (sessionId, expectedUuidBuf) => {
+  const session = {
+    id: sessionId,
+    expectedUuidBuf,
+    downlinkRes: null,
+    downlinkQueue: [],
+    respHeaderSent: false,
+    uplinkBuf: Buffer.alloc(0),
+    pendingPosts: new Map(),
+    nextSeq: 0,
+    headerParsed: false,
+    remoteTcp: null,
+    remoteUdp: null,
+    udpTarget: null,
+    udpRxBuf: Buffer.alloc(0),
+    closed: false,
+    correlateTimer: null,
+    idleTimer: null,
+  };
+
+  const destroy = () => {
+    if (session.closed) return;
+    session.closed = true;
+    clearTimeout(session.correlateTimer);
+    clearTimeout(session.idleTimer);
+    sessions.delete(sessionId);
+    session.pendingPosts.clear();
+    session.downlinkQueue.length = 0;
+    if (session.remoteTcp && !session.remoteTcp.destroyed) {
+      session.remoteTcp.destroy();
+    }
+    if (session.remoteUdp) {
+      try { session.remoteUdp.close(); } catch {}
+      session.remoteUdp = null;
+    }
+    if (session.downlinkRes && !session.downlinkRes.writableEnded && !session.downlinkRes.destroyed) {
+      session.downlinkRes.end();
+    }
+  };
+
+  const touchIdle = () => {
+    clearTimeout(session.idleTimer);
+    session.idleTimer = setTimeout(destroy, SESSION_IDLE_TIMEOUT_MS);
+    session.idleTimer.unref();
+  };
+
+  const checkCorrelated = () => {
+    if (session.downlinkRes && session.headerParsed) {
+      clearTimeout(session.correlateTimer);
+      session.correlateTimer = null;
+    }
+  };
+
+  const writeDownlink = (chunk) => {
+    if (session.closed) return true;
+    touchIdle();
+    const out = session.respHeaderSent ? chunk : Buffer.concat([VLESS_RESPONSE_HEADER, chunk]);
+    session.respHeaderSent = true;
+    if (!session.downlinkRes || session.downlinkRes.destroyed || session.downlinkRes.writableEnded) {
+      session.downlinkQueue.push(out);
+      return true;
+    }
+    return session.downlinkRes.write(out);
+  };
+
+  const flushDownlinkQueue = () => {
+    if (!session.downlinkRes || session.closed) return;
+    while (session.downlinkQueue.length > 0 && !session.closed) {
+      const chunk = session.downlinkQueue.shift();
+      if (!session.downlinkRes.write(chunk)) {
+        session.remoteTcp?.pause();
+        session.downlinkRes.once("drain", () => {
+          if (!session.closed) session.remoteTcp?.resume();
+        });
+        break;
+      }
+    }
+  };
+
+  const forwardUdpPayload = (chunk) => {
+    session.udpRxBuf = session.udpRxBuf.length ? Buffer.concat([session.udpRxBuf, chunk]) : chunk;
+    while (session.udpRxBuf.length >= 2 && session.remoteUdp && session.udpTarget) {
+      const pktLen = session.udpRxBuf.readUInt16BE(0);
+      if (session.udpRxBuf.length < 2 + pktLen) break;
+      const pkt = session.udpRxBuf.subarray(2, 2 + pktLen);
+      session.udpRxBuf = session.udpRxBuf.subarray(2 + pktLen);
+      session.remoteUdp.send(pkt, session.udpTarget.port, session.udpTarget.host);
+    }
+  };
+
+  const handleUplinkChunk = (chunk) => {
+    if (session.closed) return;
+    touchIdle();
+
+    if (!session.headerParsed) {
+      session.uplinkBuf = session.uplinkBuf.length
+        ? Buffer.concat([session.uplinkBuf, chunk])
+        : chunk;
+      const parsed = parseVlessHeader(session.uplinkBuf, session.expectedUuidBuf);
+      if (parsed.needMore) return;
+      if (parsed.error) {
+        destroy();
+        return;
+      }
+
+      session.headerParsed = true;
+      session.uplinkBuf = Buffer.alloc(0);
+      checkCorrelated();
+
+      if (parsed.cmd === 1) {
+        const remote = net.connect({ host: parsed.host, port: parsed.port });
+        session.remoteTcp = remote;
+        remote.setNoDelay(true);
+        if (parsed.rawData.length > 0) {
+          remote.write(parsed.rawData);
+        }
+        remote.on("data", (data) => {
+          if (!writeDownlink(data) && session.downlinkRes) {
+            remote.pause();
+            session.downlinkRes.once("drain", () => {
+              if (!session.closed) remote.resume();
+            });
+          }
+        });
+        remote.on("error", destroy);
+        remote.on("end", destroy);
+        remote.on("close", destroy);
+      } else {
+        session.udpTarget = { host: parsed.host, port: parsed.port };
+        const udp = dgram.createSocket(parsed.addrType === 3 ? "udp6" : "udp4");
+        session.remoteUdp = udp;
+        udp.on("message", (msg) => {
+          const lenBuf = Buffer.allocUnsafe(2);
+          lenBuf.writeUInt16BE(msg.length, 0);
+          writeDownlink(Buffer.concat([lenBuf, msg]));
+        });
+        udp.on("error", destroy);
+        if (parsed.rawData.length > 0) {
+          forwardUdpPayload(parsed.rawData);
+        }
+      }
+      return;
+    }
+
+    if (session.remoteTcp && !session.remoteTcp.destroyed) {
+      session.remoteTcp.write(chunk);
+    } else if (session.remoteUdp) {
+      forwardUdpPayload(chunk);
+    }
+  };
+
+  session.attachDownlink = (res) => {
+    if (session.downlinkRes || session.closed) return false;
+    session.downlinkRes = res;
+    touchIdle();
+    checkCorrelated();
+    res.on("close", destroy);
+    res.on("error", destroy);
+    flushDownlinkQueue();
+    return true;
+  };
+
+  session.pushPost = (seq, body) => {
+    if (session.closed) return false;
+    if (seq < session.nextSeq) return true; // 忽略重复乱序旧包
+    if (!session.pendingPosts.has(seq)) {
+      if (session.pendingPosts.size >= MAX_BUFFERED_POSTS) {
+        destroy();
+        return false;
+      }
+      session.pendingPosts.set(seq, body);
+    }
+    while (session.pendingPosts.has(session.nextSeq) && !session.closed) {
+      const nextBody = session.pendingPosts.get(session.nextSeq);
+      session.pendingPosts.delete(session.nextSeq);
+      session.nextSeq += 1;
+      handleUplinkChunk(nextBody);
+    }
+    return !session.closed;
+  };
+
+  session.destroy = destroy;
+  session.correlateTimer = setTimeout(() => {
+    if (!session.downlinkRes || !session.headerParsed) {
+      destroy();
+    }
+  }, SESSION_CORRELATE_TIMEOUT_MS);
+  session.correlateTimer.unref();
+  touchIdle();
+
+  sessions.set(sessionId, session);
+  return session;
+};
+
+const getOrCreateSession = (sessionId, expectedUuidBuf) =>
+  sessions.get(sessionId) || createSession(sessionId, expectedUuidBuf);
+
+// ---------- 主流程 ----------
+(async () => {
+  const { uuid, uuidBuf, xhttpPath } = await loadCredentials();
+  await writeFileAtomic(SHARE_LINK_PATH, buildXhttpLink(uuid, xhttpPath), 0o600);
+
+  const prefix = `${xhttpPath}/`;
+
+  const server = http.createServer(async (req, res) => {
+    const reqPath = (req.url || "/").split(/[?#]/, 1)[0];
+    const method = req.method || "GET";
+
+    if (method === "OPTIONS" && reqPath.startsWith(prefix)) {
+      setCommonHeaders(res);
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+
+    if (!reqPath.startsWith(prefix)) {
+      req.resume();
+      res.writeHead(403, { "Content-Type": "text/plain; charset=utf-8", Connection: "close" });
+      res.end("Access Denied");
+      return;
+    }
+
+    const rest = reqPath.slice(prefix.length).replace(/\/+$/, "");
+    const parts = rest.split("/").filter(Boolean);
+
+    // packet-up 下行: GET /<path>/<sessionId>
+    if (method === "GET" && parts.length === 1) {
+      req.resume();
+      const sessionId = parts[0];
+      const session = getOrCreateSession(sessionId, uuidBuf);
+
+      setCommonHeaders(res, {
+        "Content-Type": "text/event-stream",
+        "X-Accel-Buffering": "no",
+      });
+      if (!session.attachDownlink(res)) {
+        res.writeHead(409);
+        res.end();
+        return;
+      }
+      res.writeHead(200);
+      res.flushHeaders();
+      return;
+    }
+
+    // packet-up 上行: POST /<path>/<sessionId>/<seq>
+    if (method === "POST" && parts.length === 2 && /^\d+$/.test(parts[1])) {
+      const sessionId = parts[0];
+      const seq = Number(parts[1]);
+      if (!Number.isSafeInteger(seq)) {
+        req.resume();
+        res.writeHead(400);
+        res.end();
+        return;
+      }
+
+      try {
+        const body = await readRequestBody(req, MAX_EACH_POST_BYTES);
+        const session = getOrCreateSession(sessionId, uuidBuf);
+        const ok = session.pushPost(seq, body);
+        setCommonHeaders(res);
+        res.writeHead(ok ? 200 : 400, { "Content-Length": 0 });
+        res.end();
+      } catch (err) {
+        res.writeHead(err.statusCode || 400, { "Content-Length": 0 });
+        res.end();
+      }
+      return;
+    }
+
+    req.resume();
+    res.writeHead(403, { "Content-Type": "text/plain; charset=utf-8", Connection: "close" });
+    res.end("Access Denied");
+  });
+
+  server.keepAliveTimeout = 65_000;
+  server.headersTimeout = 70_000;
+
+  for (const signal of ["SIGINT", "SIGTERM"]) {
+    process.once(signal, () => {
+      for (const s of [...sessions.values()]) s.destroy();
+      server.closeAllConnections?.();
+      server.close(() => process.exit(0));
+    });
+  }
+
+  server.listen(SERVER_PORT, "0.0.0.0", () => {
+    console.log("✅ Running...");
+  });
+})();
