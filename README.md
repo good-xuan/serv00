@@ -12,17 +12,13 @@
 
 ### Linux 更新 Xray
 
-```bash
-wget -qO- (https://raw.githubusercontent.com/good-xuan/serv00/refs/heads/main/linux_xray.sh) | bash
-```
+
 
 ### 安装 sing-box
 
 项目地址：[frankiejun/serv00-play](https://github.com/frankiejun/serv00-play)
 
-```bash
-bash <(curl -Ls https://raw.githubusercontent.com/k0baya/x-for-serv00/main/entrypoint.sh)
-```
+
 
 ## 3. 环境重置
 
