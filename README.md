@@ -34,17 +34,17 @@ bash <(curl -Ls (https://raw.githubusercontent.com/k0baya/x-for-serv00/main/rese
 | sing-box | [chika0801/sing-box-examples](https://github.com/chika0801/sing-box-examples) |
 
 
-[!NOTE]
-即使快速浏览也应该了解的补充信息。
+>[!NOTE]
+>即使快速浏览也应该了解的补充信息。
 
-[!TIP]
-帮助用户更好或更轻松完成操作的可选建议。
+>[!TIP]
+>帮助用户更好或更轻松完成操作的可选建议。
 
-[!IMPORTANT]
-用户为达成目标必须知道的关键信息。
+>[!IMPORTANT]
+>用户为达成目标必须知道的关键信息。
 
-[!WARNING]
-需要立即注意以防止出现问题的紧急信息。
+>[!WARNING]
+>需要立即注意以防止出现问题的紧急信息。
 
 [!CAUTION]
 提示某些操作可能带来的风险或负面后果。
