@@ -44,6 +44,23 @@ const MAX_BUFFERED_POSTS = parsePositiveInt(
   30,
   "SC_MAX_BUFFERED_POSTS"
 );
+const parsePaddingRange = (raw, fallback = [100, 1000]) => {
+  const s = String(raw ?? "").trim().toLowerCase();
+  if (s === "0" || s === "false" || s === "off") return null;
+  if (!s) return fallback;
+  const m = s.match(/^(\d+)(?:-(\d+))?$/);
+  if (!m) return fallback;
+  const min = Number(m[1]);
+  const max = m[2] ? Number(m[2]) : min;
+  return min >= 0 && max >= min ? [min, max] : fallback;
+};
+
+const X_PADDING_RANGE = parsePaddingRange(process.env.X_PADDING_BYTES, [100, 1000]);
+const MAX_DOWNLINK_QUEUE_BYTES = parsePositiveInt(
+  process.env.MAX_DOWNLINK_QUEUE_BYTES,
+  2 * 1024 * 1024,
+  "MAX_DOWNLINK_QUEUE_BYTES"
+);
 const SESSION_CORRELATE_TIMEOUT_MS = 30_000;
 const SESSION_IDLE_TIMEOUT_MS = 120_000;
 const VLESS_RESPONSE_HEADER = Buffer.from([0x00, 0x00]);
@@ -63,8 +80,30 @@ const writeFileAtomic = async (filePath, content, mode = 0o600) => {
   }
 };
 
-const randomPadding = (min = 100, max = 1000) =>
-  "X".repeat(crypto.randomInt(min, max + 1));
+const randomPadding = () => {
+  const [min, max] = X_PADDING_RANGE || [100, 1000];
+  return "X".repeat(crypto.randomInt(min, max + 1));
+};
+
+const isValidRequestPadding = (req) => {
+  if (!X_PADDING_RANGE) return true;
+  const [min, max] = X_PADDING_RANGE;
+
+  let padding = "";
+  const referer = req.headers.referer;
+  if (typeof referer === "string" && referer.includes("x_padding=")) {
+    try {
+      padding = new URL(referer, "http://localhost").searchParams.get("x_padding") || "";
+    } catch {
+      const m = referer.match(/[?&]x_padding=([^&]*)/);
+      padding = m ? decodeURIComponent(m[1]) : "";
+    }
+  } else if (typeof req.headers["x-padding"] === "string") {
+    padding = req.headers["x-padding"];
+  }
+
+  return padding.length >= min && padding.length <= max;
+};
 
 const isMatchingPath = (reqPath, targetBuf) => {
   const reqBuf = Buffer.from(reqPath, "utf8");
@@ -215,6 +254,7 @@ const createSession = (sessionId, expectedUuidBuf) => {
     expectedUuidBuf,
     downlinkRes: null,
     downlinkQueue: [],
+    downlinkQueueBytes: 0,
     respHeaderSent: false,
     uplinkBuf: Buffer.alloc(0),
     pendingPosts: new Map(),
@@ -237,6 +277,7 @@ const createSession = (sessionId, expectedUuidBuf) => {
     sessions.delete(sessionId);
     session.pendingPosts.clear();
     session.downlinkQueue.length = 0;
+    session.downlinkQueueBytes = 0;
     if (session.remoteTcp && !session.remoteTcp.destroyed) {
       session.remoteTcp.destroy();
     }
@@ -269,6 +310,10 @@ const createSession = (sessionId, expectedUuidBuf) => {
     session.respHeaderSent = true;
     if (!session.downlinkRes || session.downlinkRes.destroyed || session.downlinkRes.writableEnded) {
       session.downlinkQueue.push(out);
+      session.downlinkQueueBytes += out.length;
+      if (session.downlinkQueueBytes >= MAX_DOWNLINK_QUEUE_BYTES) {
+        return false;
+      }
       return true;
     }
     return session.downlinkRes.write(out);
@@ -278,13 +323,17 @@ const createSession = (sessionId, expectedUuidBuf) => {
     if (!session.downlinkRes || session.closed) return;
     while (session.downlinkQueue.length > 0 && !session.closed) {
       const chunk = session.downlinkQueue.shift();
+      session.downlinkQueueBytes -= chunk.length;
       if (!session.downlinkRes.write(chunk)) {
         session.remoteTcp?.pause();
         session.downlinkRes.once("drain", () => {
-          if (!session.closed) session.remoteTcp?.resume();
+          if (!session.closed) flushDownlinkQueue();
         });
-        break;
+        return;
       }
+    }
+    if (!session.closed && session.downlinkQueueBytes < MAX_DOWNLINK_QUEUE_BYTES) {
+      session.remoteTcp?.resume();
     }
   };
 
@@ -326,11 +375,13 @@ const createSession = (sessionId, expectedUuidBuf) => {
           remote.write(parsed.rawData);
         }
         remote.on("data", (data) => {
-          if (!writeDownlink(data) && session.downlinkRes) {
+          if (!writeDownlink(data)) {
             remote.pause();
-            session.downlinkRes.once("drain", () => {
-              if (!session.closed) remote.resume();
-            });
+            if (session.downlinkRes) {
+              session.downlinkRes.once("drain", () => {
+                if (!session.closed) remote.resume();
+              });
+            }
           }
         });
         remote.on("error", destroy);
@@ -465,18 +516,24 @@ const getOrCreateSession = (sessionId, expectedUuidBuf) =>
     // packet-up 下行: GET /<path>/<sessionId>
     if (method === "GET" && parts.length === 1) {
       req.resume();
+      if (!isValidRequestPadding(req)) {
+        res.writeHead(400, { "Content-Length": 0, Connection: "close" });
+        res.end();
+        return;
+      }
+
       const sessionId = parts[0];
       const session = getOrCreateSession(sessionId, uuidBuf);
+      if (!session.attachDownlink(res)) {
+        res.writeHead(409, { "Content-Length": 0, Connection: "close" });
+        res.end();
+        return;
+      }
 
       setCommonHeaders(res, {
         "Content-Type": "text/event-stream",
         "X-Accel-Buffering": "no",
       });
-      if (!session.attachDownlink(res)) {
-        res.writeHead(409);
-        res.end();
-        return;
-      }
       res.writeHead(200);
       res.flushHeaders();
       return;
@@ -484,11 +541,18 @@ const getOrCreateSession = (sessionId, expectedUuidBuf) =>
 
     // packet-up 上行: POST /<path>/<sessionId>/<seq>
     if (method === "POST" && parts.length === 2 && /^\d+$/.test(parts[1])) {
+      if (!isValidRequestPadding(req)) {
+        req.resume();
+        res.writeHead(400, { "Content-Length": 0, Connection: "close" });
+        res.end();
+        return;
+      }
+
       const sessionId = parts[0];
       const seq = Number(parts[1]);
       if (!Number.isSafeInteger(seq)) {
         req.resume();
-        res.writeHead(400);
+        res.writeHead(400, { "Content-Length": 0, Connection: "close" });
         res.end();
         return;
       }
