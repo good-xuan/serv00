@@ -10,15 +10,9 @@
 
 ## 2. 安装与更新
 
-### Linux 更新 Xray
-
-
-
 ### 安装 sing-box
 
 项目地址：[frankiejun/serv00-play](https://github.com/frankiejun/serv00-play)
-
-
 
 ## 3. 环境重置
 
