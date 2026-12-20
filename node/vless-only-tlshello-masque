@@ -6,46 +6,18 @@ const path = require("node:path");
 const { spawn, execFile } = require("node:child_process");
 const os = require("node:os");
 const crypto = require("node:crypto");
-const { Readable } = require("node:stream");
+const zlib = require("node:zlib");
+const { Readable, Transform } = require("node:stream");
 const { pipeline } = require("node:stream/promises");
+const { setTimeout: delay } = require("node:timers/promises");
 const { promisify } = require("node:util");
 
 const execFileAsync = promisify(execFile);
+const IO_CHUNK_SIZE = 16 * 1024;
 
 // ==============================================================================
 // 1. 核心配置与常量
 // ==============================================================================
-const CONFIG = {
-  PORT: parseInt(process.env.SERVER_PORT || process.env.PORT || "3000", 10),
-  UUID: process.env.UUID || "",
-  LINK_NAME: process.env.LINK_NAME || "Node",
-  CDN_HOST: process.env.CDN_HOST || "www.visa.com.sg",
-  SERVER_IP: process.env.SERVER_IP || "127.0.0.1",
-
-  XRAY_URL:
-    process.env.XRAY_URL ||
-    `https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-${process.arch === "arm64" ? "arm64-v8a" : "64"}.zip`,
-  USQUE_URL: process.env.USQUE_URL || "", // 留空则自动通过 GitHub API 获取最新 Release 资产
-  ENABLE_XRAY: process.env.ENABLE_XRAY !== "false",
-  ENABLE_PQ: process.env.ENABLE_PQ !== "false",
-
-  // MASQUE (Cloudflare WARP) 参数
-  MASQUE_ALPN: process.env.MASQUE_ALPN || "h3", // 可选 "h2" (TCP) 或 "h3" (QUIC/UDP)
-  MASQUE_PORT: parseInt(process.env.MASQUE_PORT || "443", 10), // 可选 443, 500, 1701, 4443, 4500, 8095, 8443
-  MASQUE_SNI: process.env.MASQUE_SNI || "consumer-masque.cloudflareclient.com",
-  MASQUE_ENDPOINT: process.env.MASQUE_ENDPOINT || "", // 留空则优先使用 usque 返回的 endpoint_h2_v4 / endpoint_v4，兜底 162.159.198.2
-
-  // Hysteria2 参数（HY_HOST 支持域名或 ipv4:port，拆分后端口仅用于分享链接，监听仍使用 HY_PORT）
-  HY_PORT: 0,
-  HY_HOST: "",
-  HY_LINK_PORT: 0,
-  // 手工填写 Hysteria2 连接地址（如 "123.4.1.3:12001" 或 "123.4.1.3"）；留空则使用 CUSTOM_DOMAIN / SERVER_IP
-  MANUAL_HY_HOST: "",
-
-  CUSTOM_DOMAIN: process.env.CUSTOM_DOMAIN || "",
-  PERSIST_FILE: path.join(__dirname, ".sys_data"),
-};
-
 const parsePort = (raw, fallback, name) => {
   const value = raw === undefined || raw === "" ? fallback : Number(raw);
   if (!Number.isInteger(value) || value < 1 || value > 65535) {
@@ -63,6 +35,37 @@ const parseHostAndPort = (raw, defaultPort, name) => {
   return { host, port: port ? parsePort(port, defaultPort, name) : defaultPort };
 };
 
+const CONFIG = {
+  PORT: parsePort(process.env.SERVER_PORT || process.env.PORT, 3000, "SERVER_PORT"),
+  UUID: process.env.UUID || "",
+  LINK_NAME: process.env.LINK_NAME || "Node",
+  CDN_HOST: process.env.CDN_HOST || "www.visa.com.sg",
+  SERVER_IP: process.env.SERVER_IP || "127.0.0.1",
+
+  XRAY_URL:
+    process.env.XRAY_URL ||
+    `https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-${process.arch === "arm64" ? "arm64-v8a" : "64"}.zip`,
+  USQUE_URL: process.env.USQUE_URL || "", // 留空则自动通过 GitHub API 获取最新 Release 资产
+  ENABLE_XRAY: process.env.ENABLE_XRAY !== "false",
+  ENABLE_PQ: process.env.ENABLE_PQ !== "false",
+
+  // MASQUE (Cloudflare WARP) 参数
+  MASQUE_ALPN: process.env.MASQUE_ALPN || "h3", // 可选 "h3" (QUIC/UDP) 或 "h2" (TCP)
+  MASQUE_PORT: parsePort(process.env.MASQUE_PORT, 443, "MASQUE_PORT"), // 可选 443, 500, 1701, 4443, 4500, 8095, 8443
+  MASQUE_SNI: process.env.MASQUE_SNI || "consumer-masque.cloudflareclient.com",
+  MASQUE_ENDPOINT: process.env.MASQUE_ENDPOINT || "", // 留空则优先使用 usque 返回的 endpoint_v4 / endpoint_h2_v4，兜底 162.159.198.2
+
+  // Hysteria2 参数（HY_HOST 支持域名或 ipv4:port，拆分后端口仅用于分享链接，监听仍使用 HY_PORT）
+  HY_PORT: 0,
+  HY_HOST: "",
+  HY_LINK_PORT: 0,
+  // 手工填写 Hysteria2 连接地址（如 "123.4.1.3:12001" 或 "123.4.1.3"）；留空则使用 CUSTOM_DOMAIN / SERVER_IP
+  MANUAL_HY_HOST: "",
+
+  CUSTOM_DOMAIN: process.env.CUSTOM_DOMAIN || "",
+  PERSIST_FILE: path.join(__dirname, ".sys_data"),
+};
+
 CONFIG.HY_PORT = parsePort(process.env.HY_PORT, CONFIG.PORT, "HY_PORT");
 const hyParsed = parseHostAndPort(
   process.env.HY_HOST || CONFIG.MANUAL_HY_HOST || CONFIG.CUSTOM_DOMAIN || CONFIG.SERVER_IP,
@@ -78,12 +81,230 @@ const TMP = path.join(__dirname, "tmp");
 const FILES = {
   BIN: path.join(TMP, randomStr()),
   ZIP: path.join(TMP, `${randomStr()}.zip`),
-  CFG: path.join(TMP, "config.json"),
   LINKS: path.join(__dirname, "LINK.txt"),
 };
 
 // 辅助工具
 const exists = async (p) => fs.access(p).then(() => true, () => false);
+
+const writeFileAtomic = async (filePath, content, mode = 0o600) => {
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  try {
+    await fs.writeFile(tmpPath, content, { mode });
+    await fs.rename(tmpPath, filePath);
+  } catch (err) {
+    await fs.rm(tmpPath, { force: true }).catch(() => {});
+    throw err;
+  }
+};
+
+const createFatalError = (message) => {
+  const err = new Error(message);
+  err.noRetry = true;
+  return err;
+};
+
+const findFileByName = async (dir, targetName) => {
+  const entries = await fs.readdir(dir, { recursive: true, withFileTypes: true });
+  for (const entry of entries) {
+    if (entry.isFile() && entry.name === targetName) {
+      return path.join(entry.parentPath ?? entry.path ?? dir, entry.name);
+    }
+  }
+  return "";
+};
+
+const hasUnzipCommand = () =>
+  execFileAsync("unzip", ["-v"], { timeout: 5_000, maxBuffer: 64 * 1024 })
+    .then(() => true)
+    .catch(() => false);
+
+const readExact = async (fh, buffer, length, position) => {
+  let offset = 0;
+  while (offset < length) {
+    const { bytesRead } = await fh.read(buffer, offset, length - offset, position + offset);
+    if (bytesRead === 0) {
+      throw new Error("Unexpected EOF while reading ZIP archive");
+    }
+    offset += bytesRead;
+  }
+};
+
+const extractZipEntry = async (archivePath, targetName, outputPath) => {
+  const targetNameBytes = Buffer.from(targetName, "utf8");
+  const fh = await fs.open(archivePath, "r");
+
+  try {
+    const { size: fileSize } = await fh.stat();
+    if (fileSize < 22) {
+      throw new Error("Invalid ZIP file: too small");
+    }
+
+    const tailLen = Math.min(fileSize, 65557);
+    const tailBuf = Buffer.allocUnsafe(tailLen);
+    await readExact(fh, tailBuf, tailLen, fileSize - tailLen);
+
+    let eocdPos = -1;
+    for (let i = tailLen - 22; i >= 0; i--) {
+      if (tailBuf.readUInt32LE(i) === 0x06054b50) {
+        const commentLen = tailBuf.readUInt16LE(i + 20);
+        if (i + 22 + commentLen === tailLen) {
+          eocdPos = i;
+          break;
+        }
+      }
+    }
+    if (eocdPos === -1) {
+      throw new Error("Invalid ZIP file: EOCD record not found");
+    }
+
+    const diskNo = tailBuf.readUInt16LE(eocdPos + 4);
+    const cdDisk = tailBuf.readUInt16LE(eocdPos + 6);
+    const totalEntries = tailBuf.readUInt16LE(eocdPos + 10);
+    const cdSize = tailBuf.readUInt32LE(eocdPos + 12);
+    const cdOffset = tailBuf.readUInt32LE(eocdPos + 16);
+
+    if (diskNo !== 0 || cdDisk !== 0) {
+      throw new Error("Unsupported multi-disk ZIP archive");
+    }
+    if (totalEntries === 0xffff || cdSize === 0xffffffff || cdOffset === 0xffffffff) {
+      throw new Error("Unsupported ZIP64 archive");
+    }
+    const cdEnd = cdOffset + cdSize;
+    if (cdEnd > fileSize) {
+      throw new Error("Invalid ZIP file: central directory out of bounds");
+    }
+
+    let entry = null;
+    const cdHeader = Buffer.allocUnsafe(46);
+    let pos = cdOffset;
+    for (let i = 0; i < totalEntries && pos + 46 <= cdEnd; i++) {
+      await readExact(fh, cdHeader, 46, pos);
+      if (cdHeader.readUInt32LE(0) !== 0x02014b50) {
+        throw new Error("Invalid ZIP file: bad central directory header");
+      }
+
+      const flags = cdHeader.readUInt16LE(8);
+      const method = cdHeader.readUInt16LE(10);
+      const crc32 = cdHeader.readUInt32LE(16);
+      const compSize = cdHeader.readUInt32LE(20);
+      const uncompSize = cdHeader.readUInt32LE(24);
+      const nameLen = cdHeader.readUInt16LE(28);
+      const extraLen = cdHeader.readUInt16LE(30);
+      const commentLen = cdHeader.readUInt16LE(32);
+      const localHeaderOffset = cdHeader.readUInt32LE(42);
+
+      if (pos + 46 + nameLen + extraLen + commentLen > cdEnd) {
+        throw new Error("Invalid ZIP file: truncated central directory entry");
+      }
+
+      if (nameLen === targetNameBytes.length) {
+        const nameBuf = Buffer.allocUnsafe(nameLen);
+        await readExact(fh, nameBuf, nameLen, pos + 46);
+        if (nameBuf.equals(targetNameBytes)) {
+          if ((flags & 0x1) !== 0) {
+            throw new Error(`ZIP entry "${targetName}" is encrypted`);
+          }
+          if (
+            compSize === 0xffffffff ||
+            uncompSize === 0xffffffff ||
+            localHeaderOffset === 0xffffffff
+          ) {
+            throw new Error("Unsupported ZIP64 entry");
+          }
+          entry = { method, crc32, compSize, uncompSize, localHeaderOffset };
+          break;
+        }
+      }
+      pos += 46 + nameLen + extraLen + commentLen;
+    }
+
+    if (!entry) {
+      throw new Error(`Entry "${targetName}" not found in ZIP archive`);
+    }
+    if (entry.method !== 0 && entry.method !== 8) {
+      throw new Error(`Unsupported ZIP compression method: ${entry.method}`);
+    }
+
+    if (entry.localHeaderOffset + 30 > fileSize) {
+      throw new Error("Invalid ZIP file: local header out of bounds");
+    }
+    const lfh = Buffer.allocUnsafe(30);
+    await readExact(fh, lfh, 30, entry.localHeaderOffset);
+    if (lfh.readUInt32LE(0) !== 0x04034b50) {
+      throw new Error("Invalid ZIP file: bad local file header");
+    }
+    const lfhNameLen = lfh.readUInt16LE(26);
+    const lfhExtraLen = lfh.readUInt16LE(28);
+    const dataStart = entry.localHeaderOffset + 30 + lfhNameLen + lfhExtraLen;
+
+    if (dataStart + entry.compSize > fileSize) {
+      throw new Error("Invalid ZIP file: compressed data out of bounds");
+    }
+
+    if (entry.compSize === 0) {
+      if (entry.method === 0 && entry.uncompSize === 0 && entry.crc32 === 0) {
+        await fs.writeFile(outputPath, "", { mode: 0o755 });
+        return;
+      }
+      throw new Error("Invalid empty compressed entry");
+    }
+
+    // 复用当前打开的 FileHandle，避免重复 open/close
+    const readStream = fh.createReadStream({
+      start: dataStart,
+      end: dataStart + entry.compSize - 1,
+      autoClose: false,
+      highWaterMark: IO_CHUNK_SIZE,
+    });
+    const writeStream = createWriteStream(outputPath, {
+      mode: 0o755,
+      highWaterMark: IO_CHUNK_SIZE,
+    });
+
+    let actualSize = 0;
+    let actualCrc = 0;
+    const verifier = new Transform({
+      highWaterMark: IO_CHUNK_SIZE,
+      transform(chunk, _, cb) {
+        actualSize += chunk.length;
+        actualCrc = zlib.crc32(chunk, actualCrc);
+        cb(null, chunk);
+      },
+    });
+
+    if (entry.method === 0) {
+      await pipeline(readStream, verifier, writeStream);
+    } else {
+      const inflater = zlib.createInflateRaw({ chunkSize: IO_CHUNK_SIZE });
+      await pipeline(readStream, inflater, verifier, writeStream);
+    }
+
+    if (actualSize !== entry.uncompSize) {
+      throw new Error(`ZIP size mismatch: expected ${entry.uncompSize}, got ${actualSize}`);
+    }
+    if (actualCrc !== entry.crc32) {
+      throw new Error(`ZIP CRC-32 mismatch for ${targetName}`);
+    }
+  } finally {
+    await fh.close();
+  }
+};
+
+const extractBinary = async (archivePath, targetDir, targetName) => {
+  const directOut = path.join(targetDir, targetName);
+  if (await hasUnzipCommand()) {
+    await execFileAsync("unzip", ["-oq", archivePath, "-d", targetDir], {
+      timeout: 30_000,
+      maxBuffer: 1024 * 1024,
+    });
+    const found = await findFileByName(targetDir, targetName);
+    if (!found) throw new Error(`${targetName} binary not found in archive`);
+    return found;
+  }
+  await extractZipEntry(archivePath, targetName, directOut);
+  return directOut;
+};
 
 const computeCertSha256 = async (xrayBin, certificateLines) => {
   const pem = Array.isArray(certificateLines)
@@ -116,38 +337,59 @@ const toCidr = (ip, prefix) => {
   return val.includes("/") ? val : `${val}/${prefix}`;
 };
 
-// 流式下载（Pipeline），避免占用 V8 堆内存
-const downloadStream = async (url, dest, timeoutMs = 180_000) => {
+// 流式下载（Pipeline）+ 智能指数退避重试
+const downloadStreamOnce = async (url, dest, timeoutMs = 180_000) => {
   const signal = AbortSignal.timeout(timeoutMs);
   const res = await fetch(url, {
     redirect: "follow",
     signal,
     headers: { "User-Agent": "node-xray-masque" },
   });
-  if (!res.ok || !res.body) {
+  if (res.url && !res.url.startsWith("https://")) {
     await res.body?.cancel().catch(() => {});
-    throw new Error(`Download failed: ${res.status} ${res.statusText}`);
+    throw createFatalError(`Refusing non-HTTPS redirect: ${res.url}`);
   }
-  await pipeline(Readable.fromWeb(res.body), createWriteStream(dest), { signal });
+  if (!res.ok) {
+    await res.body?.cancel().catch(() => {});
+    const msg = `Download failed: ${res.status} ${res.statusText}`.trim();
+    throw res.status >= 400 && res.status < 500 ? createFatalError(msg) : new Error(msg);
+  }
+  if (!res.body) {
+    throw new Error("Download failed: empty response body");
+  }
+  await pipeline(Readable.fromWeb(res.body), createWriteStream(dest, { mode: 0o600 }), { signal });
 };
 
-// 持久化状态管理
+const downloadStream = async (url, dest, { retries = 3, baseDelayMs = 2_000, timeoutMs = 180_000 } = {}) => {
+  for (let attempt = 1; attempt <= retries; attempt++) {
+    try {
+      await downloadStreamOnce(url, dest, timeoutMs);
+      return;
+    } catch (err) {
+      await fs.rm(dest, { force: true }).catch(() => {});
+      if (err.noRetry || attempt >= retries) throw err;
+      const waitMs = baseDelayMs * 2 ** (attempt - 1);
+      console.warn(`[warn] 下载中断 (${err.message})，${waitMs / 1000} 秒后重试...`);
+      await delay(waitMs);
+    }
+  }
+};
+
+// 持久化状态管理（原子写入）
 const State = {
   async load() {
-    if (await exists(CONFIG.PERSIST_FILE)) {
-      try {
-        return JSON.parse(await fs.readFile(CONFIG.PERSIST_FILE, "utf-8"));
-      } catch {
-        return {};
-      }
+    try {
+      return JSON.parse(await fs.readFile(CONFIG.PERSIST_FILE, "utf-8"));
+    } catch (err) {
+      if (err.code === "ENOENT") return {};
+      const backupPath = `${CONFIG.PERSIST_FILE}.corrupted.${Date.now()}`;
+      console.warn(`[warn] 状态文件解析失败，已备份至 ${backupPath}: ${err.message}`);
+      await fs.rename(CONFIG.PERSIST_FILE, backupPath).catch(() => {});
+      return {};
     }
-    return {};
   },
-  async save(data) {
-    const current = await this.load();
-    await fs.writeFile(CONFIG.PERSIST_FILE, JSON.stringify({ ...current, ...data }, null, 2), {
-      mode: 0o600,
-    });
+  async write(fullState) {
+    await writeFileAtomic(CONFIG.PERSIST_FILE, `${JSON.stringify(fullState, null, 2)}\n`, 0o600);
   },
 };
 
@@ -176,7 +418,7 @@ const resolveUsqueDownloadUrl = async () => {
   return asset.browser_download_url;
 };
 
-// 异步使用 usque 注册并提取 Cloudflare WARP MASQUE 凭证
+// 异步使用 usque 注册并提取 Cloudflare WARP MASQUE 凭证（纯 IPv4）
 const getMasqueConfigAsync = async () => {
   const usqueTmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "usque-"));
   const zipPath = path.join(usqueTmpDir, "usque.zip");
@@ -185,19 +427,7 @@ const getMasqueConfigAsync = async () => {
   try {
     const downloadUrl = await resolveUsqueDownloadUrl();
     await downloadStream(downloadUrl, zipPath);
-    await execFileAsync("unzip", ["-oq", zipPath, "-d", usqueTmpDir], {
-      timeout: 30_000,
-    });
-
-    const { stdout: findOut } = await execFileAsync(
-      "find",
-      [usqueTmpDir, "-type", "f", "-name", "usque"],
-      { encoding: "utf8", timeout: 10_000 }
-    );
-    const usquePath = findOut.trim().split(/\r?\n/)[0];
-    if (!usquePath) {
-      throw new Error("usque binary not found in archive");
-    }
+    const usquePath = await extractBinary(zipPath, usqueTmpDir, "usque");
     await fs.chmod(usquePath, 0o755);
 
     // 非交互式注册并生成 config.json
@@ -209,11 +439,12 @@ const getMasqueConfigAsync = async () => {
     const raw = JSON.parse(await fs.readFile(cfgPath, "utf8"));
     const privateKey = String(raw.private_key || "").trim();
     const publicKey = String(raw.endpoint_pub_key || "").trim();
-    const address = [toCidr(raw.ipv4, 32), toCidr(raw.ipv6, 128)].filter(Boolean);
+    const address = [toCidr(raw.ipv4, 32)].filter(Boolean);
     const endpoint =
       CONFIG.MASQUE_ENDPOINT ||
-      raw.endpoint_h2_v4 ||
-      raw.endpoint_v4 ||
+      (CONFIG.MASQUE_ALPN === "h2"
+        ? raw.endpoint_h2_v4 || raw.endpoint_v4
+        : raw.endpoint_v4 || raw.endpoint_h2_v4) ||
       "162.159.198.2";
 
     if (!privateKey || !publicKey || address.length === 0) {
@@ -235,16 +466,57 @@ const getMasqueConfigAsync = async () => {
   }
 };
 
+const stopChildProcess = (child, timeoutMs = 5_000) => {
+  if (!child || !child.pid || child.exitCode !== null || child.signalCode !== null) {
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill("SIGKILL");
+      }
+    }, timeoutMs);
+    timer.unref();
+    const finish = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    child.once("exit", finish);
+    child.once("error", finish);
+    child.kill("SIGTERM");
+  });
+};
+
 // ==============================================================================
 // 2. 核心主流程
 // ==============================================================================
 (async () => {
+  let coreProcess = null;
+  let cleanupTimer = null;
+  let heartbeatTimer = null;
+  let isShuttingDown = false;
+
+  const shutdown = async (exitCode = 0) => {
+    if (isShuttingDown) return;
+    isShuttingDown = true;
+    clearTimeout(cleanupTimer);
+    clearInterval(heartbeatTimer);
+    await stopChildProcess(coreProcess);
+    process.exit(exitCode);
+  };
+
+  for (const signal of ["SIGINT", "SIGTERM"]) {
+    process.once(signal, () => shutdown(0));
+  }
+
   if (await exists(FILES.LINKS)) await fs.unlink(FILES.LINKS).catch(() => {});
   if (await exists(TMP)) await fs.rm(TMP, { recursive: true, force: true }).catch(() => {});
   await fs.mkdir(TMP, { recursive: true });
 
   try {
     const state = await State.load();
+    const nextState = { ...state };
+    let stateDirty = false;
 
     // 1. 获取/复用 MASQUE 凭证
     let masque = state.masque || null;
@@ -252,7 +524,8 @@ const getMasqueConfigAsync = async () => {
       console.log("⏳ Registering WARP MASQUE...");
       masque = await getMasqueConfigAsync();
       if (masque) {
-        await State.save({ masque });
+        nextState.masque = masque;
+        stateDirty = true;
         console.log("🔑 MASQUE ready");
       } else {
         console.log("⚠️ MASQUE Failed");
@@ -263,7 +536,12 @@ const getMasqueConfigAsync = async () => {
     const uuid = CONFIG.UUID || state.uuid || crypto.randomUUID();
     const hyAuth = process.env.HY_AUTH || state.hyAuth || uuid;
     const xhttpPath = process.env.XHTTP_PATH || state.xhttp || `/${randomStr()}`;
-    await State.save({ uuid, hyAuth, xhttp: xhttpPath });
+    if (nextState.uuid !== uuid || nextState.hyAuth !== hyAuth || nextState.xhttp !== xhttpPath) {
+      nextState.uuid = uuid;
+      nextState.hyAuth = hyAuth;
+      nextState.xhttp = xhttpPath;
+      stateDirty = true;
+    }
 
     let keys = state.keys || {
       decryption: process.env.VLESS_DECRYPTION || "",
@@ -301,22 +579,12 @@ const getMasqueConfigAsync = async () => {
       return link.toString();
     };
 
-    const saveLink = async (content, title = "") => {
-      await fs.appendFile(FILES.LINKS, `\n${title}\n${content}\n`, "utf-8").catch(() => {});
-    };
+    const linkSections = [];
 
     if (CONFIG.ENABLE_XRAY) {
-      // 4. 下载并设置 Xray（流式下载）
+      // 4. 下载并解压 Xray（优先 unzip，缺失时回退纯 Node 流式解压）
       await downloadStream(CONFIG.XRAY_URL, FILES.ZIP);
-      await execFileAsync("unzip", ["-oq", FILES.ZIP, "-d", TMP], { timeout: 30_000 });
-
-      const { stdout: findOut } = await execFileAsync(
-        "find",
-        [TMP, "-type", "f", "-name", "xray"],
-        { encoding: "utf8", timeout: 10_000 }
-      );
-      const xrayPath = findOut.trim().split(/\r?\n/)[0];
-      if (!xrayPath) throw new Error("xray binary not found in archive");
+      const xrayPath = await extractBinary(FILES.ZIP, TMP, "xray");
       await fs.rename(xrayPath, FILES.BIN);
       await fs.chmod(FILES.BIN, 0o755);
 
@@ -335,7 +603,9 @@ const getMasqueConfigAsync = async () => {
           certArray = certData.certificate;
           keyArray = certData.key;
           certRegenerated = true;
-          await State.save({ cert: certArray.join("\n"), key: keyArray.join("\n") });
+          nextState.cert = certArray.join("\n");
+          nextState.key = keyArray.join("\n");
+          stateDirty = true;
         } catch {}
       }
 
@@ -343,7 +613,8 @@ const getMasqueConfigAsync = async () => {
       if (!certSha256 && certArray.length > 0) {
         try {
           certSha256 = await computeCertSha256(FILES.BIN, certArray);
-          await State.save({ certSha256 });
+          nextState.certSha256 = certSha256;
+          stateDirty = true;
         } catch {}
       }
 
@@ -356,12 +627,18 @@ const getMasqueConfigAsync = async () => {
           );
           if (match) {
             keys = { decryption: match[1], encryption: match[2] };
-            await State.save({ keys });
+            nextState.keys = keys;
+            stateDirty = true;
           }
         } catch {}
       }
 
-      // 7. 构建 Outbounds & Routing（使用 MASQUE 接入 WARP）
+      if (stateDirty) {
+        await State.write(nextState);
+        stateDirty = false;
+      }
+
+      // 7. 构建 Outbounds & Routing（MASQUE 纯 IPv4）
       const outbounds = [
         {
           protocol: "freedom",
@@ -384,111 +661,134 @@ const getMasqueConfigAsync = async () => {
       const routingRules = [];
 
       if (masque) {
-        outbounds.push({
-          protocol: "masque",
-          tag: "warp",
-          settings: {
-            address: CONFIG.MASQUE_ENDPOINT || masque.endpoint || "162.159.198.2",
-            port: CONFIG.MASQUE_PORT || masque.port || 443,
-          },
-          streamSettings: {
-            method: "masque",
-            masqueSettings: {
-              warp: {
-                privateKey: masque.privateKey,
-                publicKey: masque.publicKey,
-                address: masque.address,
+        const ipv4Address = masque.address.filter(
+          (addr) => typeof addr === "string" && !addr.includes(":")
+        );
+        if (ipv4Address.length > 0) {
+          outbounds.push({
+            protocol: "masque",
+            tag: "warp",
+            settings: {
+              address: CONFIG.MASQUE_ENDPOINT || masque.endpoint || "162.159.198.2",
+              port: CONFIG.MASQUE_PORT || masque.port || 443,
+            },
+            streamSettings: {
+              method: "masque",
+              masqueSettings: {
+                warp: {
+                  privateKey: masque.privateKey,
+                  publicKey: masque.publicKey,
+                  address: ipv4Address,
+                },
+              },
+              security: "tls",
+              tlsSettings: {
+                serverName: CONFIG.MASQUE_SNI,
+                alpn: [CONFIG.MASQUE_ALPN],
+              },
+              sockopt: {
+                domainStrategy: "UseIPv4",
               },
             },
-            security: "tls",
-            tlsSettings: {
-              serverName: CONFIG.MASQUE_SNI,
-              alpn: [CONFIG.MASQUE_ALPN],
-            },
-          },
-        });
+          });
 
-        routingRules.push(
-          { outboundTag: "warp", domain: ["google.com"] },
-          { outboundTag: "direct", network: "tcp,udp" }
-        );
+          routingRules.push(
+            { outboundTag: "warp", domain: ["google.com"] },
+            { outboundTag: "direct", network: "tcp,udp" }
+          );
+        }
       }
 
-      // 8. 写入 Xray 完整配置（需要 Xray-core v26.10.21+ 支持 MASQUE 出站）
-      await fs.writeFile(
-        FILES.CFG,
-        JSON.stringify({
-          log: { loglevel: "none" },
-          inbounds: [
-            {
-              port: CONFIG.PORT,
-              protocol: "vless",
-              settings: {
-                clients: [{ id: uuid, flow: CONFIG.FLOW }],
-                decryption: CONFIG.ENABLE_PQ && keys.decryption ? keys.decryption : "none",
-              },
-              streamSettings: {
-                sockopt: { trustedXForwardedFor: ["CF-Connecting-IP", "X-Real-IP"], tcpcongestion: "bbr" },
-                network: "xhttp",
-                security: "tls",
-                tlsSettings: { minVersion: "1.3", certificates: [{ certificate: certArray, key: keyArray }] },
-                xhttpSettings: { path: xhttpPath },
-              },
+      // 8. 通过 stdin 传入 Xray 配置，避免明文落盘 config.json
+      const configJson = JSON.stringify({
+        log: { loglevel: "none" },
+        inbounds: [
+          {
+            port: CONFIG.PORT,
+            protocol: "vless",
+            settings: {
+              clients: [{ id: uuid, flow: CONFIG.FLOW }],
+              decryption: CONFIG.ENABLE_PQ && keys.decryption ? keys.decryption : "none",
             },
-            {
-              port: CONFIG.HY_PORT,
-              protocol: "hysteria",
-              settings: {
+            streamSettings: {
+              sockopt: { trustedXForwardedFor: ["CF-Connecting-IP", "X-Real-IP"], tcpcongestion: "bbr" },
+              network: "xhttp",
+              security: "tls",
+              tlsSettings: { minVersion: "1.3", certificates: [{ certificate: certArray, key: keyArray }] },
+              xhttpSettings: { path: xhttpPath },
+            },
+          },
+          {
+            port: CONFIG.HY_PORT,
+            protocol: "hysteria",
+            settings: {
+              version: 2,
+              clients: [{ auth: hyAuth }],
+            },
+            streamSettings: {
+              network: "hysteria",
+              hysteriaSettings: {
                 version: 2,
-                clients: [{ auth: hyAuth }],
               },
-              streamSettings: {
-                network: "hysteria",
-                hysteriaSettings: {
-                  version: 2,
-                },
-                security: "tls",
-                tlsSettings: {
-                  alpn: ["h3"],
-                  certificates: [{ certificate: certArray, key: keyArray }],
-                },
+              security: "tls",
+              tlsSettings: {
+                alpn: ["h3"],
+                certificates: [{ certificate: certArray, key: keyArray }],
               },
             },
-          ],
-          dns: { servers: ["https+local://1.1.1.1/dns-query", "localhost"] },
-          outbounds,
-          routing: { domainStrategy: "AsIs", rules: routingRules },
-        }),
-        { mode: 0o600 }
-      );
+          },
+        ],
+        dns: { servers: ["https+local://1.1.1.1/dns-query", "localhost"] },
+        outbounds,
+        routing: { domainStrategy: "AsIs", rules: routingRules },
+      });
 
-      // 启动守护进程
-      spawn(FILES.BIN, ["run", "-c", FILES.CFG], { stdio: "ignore", env: process.env }).on("exit", () =>
-        process.exit(1)
-      );
+      coreProcess = spawn(FILES.BIN, ["run", "-c", "stdin:"], {
+        stdio: ["pipe", "ignore", "ignore"],
+        env: process.env,
+      });
+      coreProcess.stdin.on("error", (err) => {
+        if (err.code !== "EPIPE") console.error("[core] stdin error:", err.message);
+      });
+      coreProcess.stdin.end(configJson);
 
-      // 保存链接
+      coreProcess.on("error", (err) => {
+        console.error("[core] 进程启动失败:", err.message);
+        if (!isShuttingDown) shutdown(1);
+      });
+      coreProcess.on("exit", (exitCode) => {
+        if (!isShuttingDown) shutdown(exitCode ?? 1);
+      });
+
       if (CONFIG.SERVER_IP) {
-        await saveLink(genVlessLink(CONFIG.SERVER_IP, CONFIG.PORT, `${CONFIG.LINK_NAME}-Direct`, false), "Direct IP");
+        linkSections.push(`Direct IP\n${genVlessLink(CONFIG.SERVER_IP, CONFIG.PORT, `${CONFIG.LINK_NAME}-Direct`, false)}`);
       }
       if (CONFIG.CUSTOM_DOMAIN) {
-        await saveLink(genVlessLink(CONFIG.CUSTOM_DOMAIN, 443, CONFIG.LINK_NAME, true), "Custom Domain");
+        linkSections.push(`Custom Domain\n${genVlessLink(CONFIG.CUSTOM_DOMAIN, 443, CONFIG.LINK_NAME, true)}`);
       }
       if (CONFIG.HY_HOST) {
-        await saveLink(genHy2Link(certSha256), "Hysteria2");
+        linkSections.push(`Hysteria2\n${genHy2Link(certSha256)}`);
       }
+      if (linkSections.length > 0) {
+        await writeFileAtomic(FILES.LINKS, `${linkSections.join("\n\n")}\n`, 0o600);
+      }
+    }
+
+    if (stateDirty) {
+      await State.write(nextState);
     }
 
     console.log("✅ Initialized Async Stream Mode.");
   } catch (e) {
     console.error(e);
-    process.exit(1);
+    await shutdown(1);
   }
 
   // 延迟清理临时文件
-  setTimeout(async () => {
-    if (await exists(TMP)) await fs.rm(TMP, { recursive: true, force: true }).catch(() => {});
+  cleanupTimer = setTimeout(() => {
+    fs.rm(TMP, { recursive: true, force: true }).catch(() => {});
   }, 20_000);
+  cleanupTimer.unref();
 
-  setInterval(() => console.log("💓 Heartbeat", new Date().toISOString()), 3_600_000);
+  heartbeatTimer = setInterval(() => console.log("💓 Heartbeat", new Date().toISOString()), 3_600_000);
 })();
