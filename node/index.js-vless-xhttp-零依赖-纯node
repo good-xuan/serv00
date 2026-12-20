@@ -66,6 +66,11 @@ const writeFileAtomic = async (filePath, content, mode = 0o600) => {
 const randomPadding = (min = 100, max = 1000) =>
   "X".repeat(crypto.randomInt(min, max + 1));
 
+const isMatchingPath = (reqPath, targetBuf) => {
+  const reqBuf = Buffer.from(reqPath, "utf8");
+  return reqBuf.length === targetBuf.length && crypto.timingSafeEqual(reqBuf, targetBuf);
+};
+
 const loadCredentials = async () => {
   let state = {};
   try {
@@ -407,10 +412,38 @@ const getOrCreateSession = (sessionId, expectedUuidBuf) =>
   await writeFileAtomic(SHARE_LINK_PATH, buildXhttpLink(uuid, xhttpPath), 0o600);
 
   const prefix = `${xhttpPath}/`;
+  const subPathBuf = Buffer.from(`/${uuid.slice(-12)}`, "utf8");
+  const notFoundBuf = Buffer.from("Not Found", "utf8");
+  const serverErrBuf = Buffer.from("Internal Server Error", "utf8");
+
+  const sendText = (res, method, status, bodyBuf, extraHeaders = {}) => {
+    res.writeHead(status, {
+      "Content-Type": "text/plain; charset=utf-8",
+      "Content-Length": bodyBuf.length,
+      Connection: "close",
+      ...extraHeaders,
+    });
+    res.end(method === "HEAD" ? undefined : bodyBuf);
+  };
 
   const server = http.createServer(async (req, res) => {
     const reqPath = (req.url || "/").split(/[?#]/, 1)[0];
     const method = req.method || "GET";
+
+    if ((method === "GET" || method === "HEAD") && isMatchingPath(reqPath, subPathBuf)) {
+      req.resume();
+      try {
+        const content = await fs.readFile(SHARE_LINK_PATH);
+        sendText(res, method, 200, content, { "Cache-Control": "no-store" });
+      } catch (err) {
+        if (err.code === "ENOENT") {
+          sendText(res, method, 404, notFoundBuf, { "Cache-Control": "no-store" });
+        } else {
+          sendText(res, method, 500, serverErrBuf, { "Cache-Control": "no-store" });
+        }
+      }
+      return;
+    }
 
     if (method === "OPTIONS" && reqPath.startsWith(prefix)) {
       setCommonHeaders(res);
