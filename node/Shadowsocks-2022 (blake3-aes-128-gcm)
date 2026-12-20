@@ -1,223 +1,306 @@
-const http = require('http');
-const https = require('https');
-const fs = require('fs');
-const fsPromises = fs.promises;
-const path = require('path');
-const { spawn, exec } = require('child_process');
-const util = require('util');
-const os = require('os');
-const crypto = require('crypto');
+const dns = require("node:dns");
+const fs = require("node:fs");
+const fsPromises = require("node:fs/promises");
+const path = require("node:path");
+const os = require("node:os");
+const crypto = require("node:crypto");
+const { spawn, execFile } = require("node:child_process");
+const { promisify } = require("node:util");
+const { Readable } = require("node:stream");
+const { pipeline } = require("node:stream/promises");
 
-const execAsync = util.promisify(exec);
+const execFileAsync = promisify(execFile);
+
+// 优先使用 IPv4
+dns.setDefaultResultOrder("ipv4first");
 
 // ==============================================================================
 //  0. 核心配置聚合
 // ==============================================================================
+const SS_METHOD = process.env.SS_METHOD || "2022-blake3-aes-128-gcm";
+const SS_KEY_BYTES = SS_METHOD.includes("128") ? 16 : 32;
+
 const CONFIG = {
-    PORT: parseInt(process.env.SERVER_PORT || process.env.PORT || 3000),
-    LINK_NAME: process.env.LINK_NAME || 'Node-SS2022',
-    SERVER_IP: process.env.SERVER_IP || '127.0.0.1',
-    CUSTOM_DOMAIN: process.env.CUSTOM_DOMAIN || '', 
-    
-    // Xray 配置
-    XRAY_URL: 'https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip',
-    ENABLE_XRAY: process.env.ENABLE_XRAY !== 'false',
-    
-    // Shadowsocks 配置
-    SS_METHOD: '2022-blake3-aes-128-gcm',
-    
-    PERSIST_FILE: path.join(__dirname, '.sys_data') 
+  PORT: Number.parseInt(process.env.SERVER_PORT || process.env.PORT || "3000", 10),
+  LINK_NAME: process.env.LINK_NAME || "Node-SS2022",
+  SERVER_IP: process.env.SERVER_IP || "127.0.0.1",
+  CUSTOM_DOMAIN: process.env.CUSTOM_DOMAIN || "",
+
+  // Xray 配置
+  XRAY_URL:
+    process.env.XRAY_URL ||
+    "https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip",
+  ENABLE_XRAY: process.env.ENABLE_XRAY !== "false",
+
+  // Shadowsocks 配置
+  SS_METHOD,
+  SS_KEY_BYTES,
+
+  PERSIST_FILE: path.join(__dirname, ".sys_data"),
+  LINK_FILE: path.join(__dirname, "LINK.txt"),
+  CLEAN_TMP_DELAY_MS: 20_000,
+};
+
+const randomStr = () => crypto.randomBytes(4).toString("hex");
+const TMP = path.join(__dirname, "tmp");
+
+const FILES = {
+  BIN: path.join(TMP, randomStr()),
+  ZIP: path.join(TMP, `${randomStr()}.zip`),
+  CFG: path.join(TMP, "config.json"),
 };
 
 // ==============================================================================
 //  1. 异步工具函数 & 状态持久化管理
 // ==============================================================================
 const exists = async (filePath) => {
-    try {
-        await fsPromises.access(filePath);
-        return true;
-    } catch {
-        return false;
-    }
+  try {
+    await fsPromises.access(filePath);
+    return true;
+  } catch {
+    return false;
+  }
 };
 
 const StateManager = {
-    data: {},
-    async load() {
-        if (await exists(CONFIG.PERSIST_FILE)) {
-            try {
-                const content = await fsPromises.readFile(CONFIG.PERSIST_FILE, 'utf-8');
-                this.data = JSON.parse(content);
-            } catch (e) { 
-                this.data = {}; 
-            }
-        }
-        return this.data;
-    },
-    async save(fields) {
-        try {
-            this.data = { ...this.data, ...fields };
-            const tmpFile = CONFIG.PERSIST_FILE + '.tmp';
-            await fsPromises.writeFile(tmpFile, JSON.stringify(this.data));
-            await fsPromises.rename(tmpFile, CONFIG.PERSIST_FILE);
-        } catch (e) {
-            console.error('保存状态失败:', e);
-        }
+  data: {},
+  async load() {
+    if (await exists(CONFIG.PERSIST_FILE)) {
+      try {
+        const content = await fsPromises.readFile(CONFIG.PERSIST_FILE, "utf8");
+        this.data = JSON.parse(content);
+      } catch {
+        this.data = {};
+      }
     }
+    return this.data;
+  },
+  async save(fields) {
+    try {
+      this.data = { ...this.data, ...fields };
+      const tmpFile = `${CONFIG.PERSIST_FILE}.tmp`;
+      await fsPromises.writeFile(tmpFile, JSON.stringify(this.data, null, 2), {
+        encoding: "utf8",
+        mode: 0o600,
+      });
+      await fsPromises.rename(tmpFile, CONFIG.PERSIST_FILE);
+    } catch (e) {
+      console.error("保存状态失败:", e.message);
+    }
+  },
+};
+
+const isValidSSKey = (key, expectedBytes) => {
+  if (typeof key !== "string" || !key) return false;
+  try {
+    return Buffer.from(key, "base64").length === expectedBytes;
+  } catch {
+    return false;
+  }
 };
 
 // ==============================================================================
 //  2. 动态环境与工具函数
 // ==============================================================================
 const getMemLimit = async () => {
-    try {
-        const paths = ['/sys/fs/cgroup/memory.max', '/sys/fs/cgroup/memory/memory.limit_in_bytes'];
-        let cgroupLimit = null;
-        
-        for (const p of paths) {
-            if (await exists(p)) {
-                cgroupLimit = p;
-                break;
-            }
+  try {
+    const paths = [
+      "/sys/fs/cgroup/memory.max",
+      "/sys/fs/cgroup/memory/memory.limit_in_bytes",
+    ];
+    for (const p of paths) {
+      if (await exists(p)) {
+        const content = (await fsPromises.readFile(p, "utf8")).trim();
+        const limit = Number.parseInt(content, 10);
+        if (Number.isFinite(limit) && limit > 0 && limit < 9e15) {
+          return limit;
         }
-
-        if (cgroupLimit) {
-            const content = await fsPromises.readFile(cgroupLimit, 'utf8');
-            const limit = parseInt(content.trim());
-            return (limit > 0 && limit < 9e15) ? limit : os.totalmem();
-        }
-        return os.totalmem();
-    } catch (e) { 
-        return os.totalmem(); 
+      }
     }
+  } catch {
+    // fallback to os.totalmem()
+  }
+  return os.totalmem();
 };
 
-const randomStr = () => crypto.randomBytes(4).toString('hex');
-const TMP = path.join(__dirname, 'tmp');
-
-const FILES = {
-    BIN: path.join(TMP, `${randomStr()}`),
-    ZIP: path.join(TMP, `${randomStr()}.zip`),
-    CFG: path.join(TMP, 'config.json'),
-    LINKS: path.join(TMP, `LINK-${randomStr()}.txt`)
+const download = async (url, dest) => {
+  const res = await fetch(url, {
+    headers: { "User-Agent": "Node-Fetcher" },
+    signal: AbortSignal.timeout(30_000),
+  });
+  if (!res.ok) throw new Error(`Fetch failed: ${res.status} ${res.statusText}`);
+  if (!res.body) throw new Error("Response body is empty");
+  await pipeline(Readable.fromWeb(res.body), fs.createWriteStream(dest));
 };
 
-const download = (url, dest) => new Promise((resolve, reject) => {
-    const options = { headers: { 'User-Agent': 'Mozilla/5.0 (Compatible; Node.js)' } };
-    const get = url.startsWith('https') ? https.get : http.get;
-    get(url, options, res => {
-        if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
-            return download(res.headers.location, dest).then(resolve).catch(reject);
-        }
-        if (res.statusCode !== 200) return reject(`Status ${res.statusCode}`);
-        const file = fs.createWriteStream(dest);
-        res.pipe(file);
-        file.on('finish', () => file.close(resolve));
-    }).on('error', reject).setTimeout(30000, () => reject('Timeout'));
-});
+const findFileRecursive = async (dir, targetName) => {
+  const entries = await fsPromises.readdir(dir, { withFileTypes: true });
+  for (const entry of entries) {
+    const fullPath = path.join(dir, entry.name);
+    if (entry.isFile() && entry.name === targetName) return fullPath;
+    if (entry.isDirectory()) {
+      const found = await findFileRecursive(fullPath, targetName);
+      if (found) return found;
+    }
+  }
+  return null;
+};
 
 // 生成标准 SIP002 Shadowsocks 链接
 const genSSLink = (host, port, remarks, ssKey) => {
-    // 格式: base64(method:password)
-    const userInfo = Buffer.from(`${CONFIG.SS_METHOD}:${ssKey}`).toString('base64url');
-    return `ss://${userInfo}@${host}:${port}#${encodeURIComponent(remarks)}`;
-};
-
-const saveLink = async (content, title = '') => {
-    try { 
-        await fsPromises.appendFile(FILES.LINKS, `\n${title}\n${content}\n`, 'utf-8'); 
-    } catch(e) {}
+  const userInfo = Buffer.from(`${CONFIG.SS_METHOD}:${ssKey}`).toString("base64url");
+  return `ss://${userInfo}@${host}:${port}#${encodeURIComponent(remarks)}`;
 };
 
 const guardProcess = (name, bin, args, runEnv) => {
-    const child = spawn(bin, args, { stdio: 'ignore', env: runEnv });
-    child.on('exit', () => process.exit(1));
+  const child = spawn(bin, args, { stdio: "ignore", env: runEnv });
+
+  const shutdown = (signal) => {
+    if (!child.killed) child.kill(signal);
+    process.exit(0);
+  };
+  process.once("SIGINT", () => shutdown("SIGINT"));
+  process.once("SIGTERM", () => shutdown("SIGTERM"));
+
+  child.on("error", (err) => {
+    console.error(`❌ ${name} process error:`, err.message);
+    process.exit(1);
+  });
+
+  child.on("exit", (code, signal) => {
+    console.error(`❌ ${name} exited (code=${code}, signal=${signal})`);
+    process.exit(code ?? 1);
+  });
+
+  return child;
 };
 
 // ==============================================================================
 //  3. 执行主流程
 // ==============================================================================
-(async () => {
-    // 异步初始化运行环境
-    const memLimit = await getMemLimit();
-    const RUN_ENV = { ...process.env, GOMEMLIMIT: Math.floor(memLimit * 0.85) + 'B' };
+const main = async () => {
+  if (!Number.isInteger(CONFIG.PORT) || CONFIG.PORT < 1 || CONFIG.PORT > 65535) {
+    throw new Error(`Invalid port: ${CONFIG.PORT}`);
+  }
 
-    // 清理并重建临时目录
-    if (await exists(TMP)) {
-        await fsPromises.rm(TMP, { recursive: true, force: true });
-    }
-    await fsPromises.mkdir(TMP, { recursive: true });
+  const memLimit = await getMemLimit();
+  const RUN_ENV = {
+    ...process.env,
+    GOMEMLIMIT: `${Math.floor(memLimit * 0.85)}B`,
+  };
 
+  // 清理并重建临时目录
+  await fsPromises.rm(TMP, { recursive: true, force: true });
+  await fsPromises.mkdir(TMP, { recursive: true });
+
+  // 加载或生成符合 SS-2022 规范的密钥
+  const state = await StateManager.load();
+  let ssKey = state.ssKey;
+  if (!isValidSSKey(ssKey, CONFIG.SS_KEY_BYTES)) {
+    ssKey = crypto.randomBytes(CONFIG.SS_KEY_BYTES).toString("base64");
+    await StateManager.save({ ssKey, ssMethod: CONFIG.SS_METHOD });
+  }
+
+  if (CONFIG.ENABLE_XRAY) {
     try {
-        // 异步加载状态并处理 SS Key
-        const state = await StateManager.load();
-        let ssKey = state.ssKey;
-        if (!ssKey) {
-            ssKey = crypto.randomBytes(24).toString('base64');
-            await StateManager.save({ ssKey });
-        }
-
-        if (CONFIG.ENABLE_XRAY) {
-            await download(CONFIG.XRAY_URL, FILES.ZIP);
-            await execAsync(`unzip -o ${FILES.ZIP} -d ${TMP}`);
-            
-            const { stdout } = await execAsync(`find ${TMP} -type f -name "xray" | head -n 1`);
-            const x = stdout.toString().trim();
-            
-            await fsPromises.rename(x, FILES.BIN);
-            await fsPromises.chmod(FILES.BIN, 0o755);
-
-            // 写入 Shadowsocks Xray 配置
-            await fsPromises.writeFile(FILES.CFG, JSON.stringify({
-                log: { loglevel: 'none' },
-                inbounds: [{
-                    port: CONFIG.PORT,
-                    protocol: 'shadowsocks',
-                    streamSettings: {sockopt: {tcpcongestion: "bbr"}},
-                    settings: {
-                        method: CONFIG.SS_METHOD,
-                        password: ssKey,
-                        network: "tcp,udp"
-                    }
-                }],
-                dns: { servers: ["https+local://1.1.1.1/dns-query","localhost"] },
-                outbounds: [
-                    { protocol: 'freedom', tag: 'direct', streamSettings: { sockopt: { tcpcongestion: 'bbr',domainStrategy: 'UseIP', happyEyeballs: { tryDelayMs: 250, prioritizeIPv6: false, interleave: 1, maxConcurrentTry: 4 }} }  },
-                    { protocol: 'blackhole', tag: 'block' }
-                ]
-            }));
-            
-            guardProcess('Xray', FILES.BIN, ['-c', FILES.CFG], RUN_ENV);
-
-            // 1. 直连 IP 节点
-            if (CONFIG.SERVER_IP) {
-                const ipLink = genSSLink(CONFIG.SERVER_IP, CONFIG.PORT, `${CONFIG.LINK_NAME}-IP`, ssKey);
-                await saveLink(ipLink, 'Direct IP');
-                console.log(`\n🔗 IP 节点链接:\n${ipLink}`);
-            }
-            
-            // 2. 自定义域名节点 (不经过 CDN，直接解析)
-            if (CONFIG.CUSTOM_DOMAIN) {
-                const domainLink = genSSLink(CONFIG.CUSTOM_DOMAIN, CONFIG.PORT, `${CONFIG.LINK_NAME}-Domain`, ssKey);
-                await saveLink(domainLink, 'Custom Domain');
-                console.log(`\n🔗 域名 节点链接:\n${domainLink}`);
-            }
-        }
-
-        console.log('\n✅ Xray Shadowsocks-2022 Initialized.');
-    } catch (e) { 
-        console.error("启动失败", e);
-        process.exit(1); 
+      await download(CONFIG.XRAY_URL, FILES.ZIP);
+      await execFileAsync("unzip", ["-o", FILES.ZIP, "-d", TMP]);
+    } finally {
+      await fsPromises.unlink(FILES.ZIP).catch(() => {});
     }
 
-    // 延迟异步清理临时文件
-    setTimeout(async () => { 
-        if (await exists(TMP)) {
-            try { 
-                await fsPromises.rm(TMP, { recursive: true, force: true }); 
-            } catch(e) {}
-        }
-    }, 20000);
-    
-    setInterval(() => console.log('💓 Heartbeat', new Date().toISOString()), 3600000);
-})();
+    const xrayPath = await findFileRecursive(TMP, "xray");
+    if (!xrayPath) {
+      throw new Error("Could not find 'xray' binary in extracted files.");
+    }
+
+    await fsPromises.rename(xrayPath, FILES.BIN);
+    await fsPromises.chmod(FILES.BIN, 0o755);
+
+    const xrayConfig = {
+      log: { loglevel: "none" },
+      inbounds: [
+        {
+          listen: "0.0.0.0",
+          port: CONFIG.PORT,
+          protocol: "shadowsocks",
+          streamSettings: {
+            sockopt: { tcpCongestion: "bbr" },
+          },
+          settings: {
+            method: CONFIG.SS_METHOD,
+            password: ssKey,
+            network: "tcp,udp",
+          },
+        },
+      ],
+      dns: {
+        servers: ["https+local://1.1.1.1/dns-query", "localhost"],
+        queryStrategy: "UseIPv4",
+      },
+      outbounds: [
+        {
+          protocol: "freedom",
+          tag: "direct",
+          settings: { domainStrategy: "UseIPv4" },
+          streamSettings: {
+            sockopt: { tcpCongestion: "bbr" },
+          },
+        },
+        {
+          protocol: "blackhole",
+          tag: "block",
+        },
+      ],
+    };
+
+    await fsPromises.writeFile(FILES.CFG, JSON.stringify(xrayConfig), {
+      encoding: "utf8",
+      mode: 0o600,
+    });
+
+    guardProcess("Xray", FILES.BIN, ["-c", FILES.CFG], RUN_ENV);
+
+    const linkLines = [];
+    if (CONFIG.SERVER_IP) {
+      const ipLink = genSSLink(CONFIG.SERVER_IP, CONFIG.PORT, `${CONFIG.LINK_NAME}-IP`, ssKey);
+      linkLines.push(`Direct IP\n${ipLink}`);
+      console.log(`\n🔗 IP 节点链接:\n${ipLink}`);
+    }
+    if (CONFIG.CUSTOM_DOMAIN) {
+      const domainLink = genSSLink(
+        CONFIG.CUSTOM_DOMAIN,
+        CONFIG.PORT,
+        `${CONFIG.LINK_NAME}-Domain`,
+        ssKey
+      );
+      linkLines.push(`Custom Domain\n${domainLink}`);
+      console.log(`\n🔗 域名 节点链接:\n${domainLink}`);
+    }
+    if (linkLines.length > 0) {
+      await fsPromises.writeFile(CONFIG.LINK_FILE, `${linkLines.join("\n\n")}\n`, {
+        encoding: "utf8",
+        mode: 0o600,
+      });
+    }
+  }
+
+  console.log(`\n✅ Xray Shadowsocks-2022 Initialized on 0.0.0.0:${CONFIG.PORT}`);
+
+  // 延迟异步清理临时文件（不影响根目录的 LINK.txt）
+  const cleanTimer = setTimeout(async () => {
+    await fsPromises.rm(TMP, { recursive: true, force: true }).catch(() => {});
+  }, CONFIG.CLEAN_TMP_DELAY_MS);
+  cleanTimer.unref();
+
+  const heartbeat = setInterval(
+    () => console.log("💓 Heartbeat", new Date().toISOString()),
+    3_600_000
+  );
+  heartbeat.unref();
+};
+
+main().catch((e) => {
+  console.error("❌ 启动失败:", e.message);
+  process.exit(1);
+});
