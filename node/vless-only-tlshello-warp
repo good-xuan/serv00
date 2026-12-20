@@ -30,7 +30,7 @@ const CONFIG = {
   ENABLE_PQ: process.env.ENABLE_PQ !== "false",
 
   // MASQUE (Cloudflare WARP) 参数
-  MASQUE_ALPN: process.env.MASQUE_ALPN || "h2", // 可选 "h2" (TCP) 或 "h3" (QUIC/UDP)
+  MASQUE_ALPN: process.env.MASQUE_ALPN || "h3", // 可选 "h2" (TCP) 或 "h3" (QUIC/UDP)
   MASQUE_PORT: parseInt(process.env.MASQUE_PORT || "443", 10), // 可选 443, 500, 1701, 4443, 4500, 8095, 8443
   MASQUE_SNI: process.env.MASQUE_SNI || "consumer-masque.cloudflareclient.com",
   MASQUE_ENDPOINT: process.env.MASQUE_ENDPOINT || "", // 留空则优先使用 usque 返回的 endpoint_h2_v4 / endpoint_v4，兜底 162.159.198.2
