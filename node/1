@@ -1,0 +1,985 @@
+"use strict";
+
+const fs = require("node:fs/promises");
+const { createWriteStream, constants: fsConstants } = require("node:fs");
+const { createServer } = require("node:http");
+const { once } = require("node:events");
+const path = require("node:path");
+const { spawn, execFile } = require("node:child_process");
+const crypto = require("node:crypto");
+const zlib = require("node:zlib");
+const { Readable, Transform } = require("node:stream");
+const { pipeline } = require("node:stream/promises");
+const { setTimeout: delay } = require("node:timers/promises");
+const { promisify } = require("node:util");
+
+const execFileAsync = promisify(execFile);
+
+const IO_CHUNK_SIZE = 16 * 1024;
+const BIN_DELETE_DELAY_MS = 2_000;
+const HEALTHY_RESET_MS = 60_000;
+const USER_AGENT = "node-xray-launcher";
+const XRAY_LATEST_URL = "https://github.com/XTLS/Xray-core/releases/latest";
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
+
+// ---------- 环境变量配置（保留原有环境变量名） ----------
+const parseIntEnv = (raw, fallback, name, min = 1, max = Number.MAX_SAFE_INTEGER) => {
+  const normalized = raw === undefined || raw === null ? "" : String(raw).trim();
+  const value = normalized === "" ? fallback : Number(normalized);
+  if (!Number.isInteger(value) || value < min || value > max) {
+    throw new Error(`Invalid integer for ${name}: ${raw}`);
+  }
+  return value;
+};
+
+const parsePort = (raw, fallback, name) => parseIntEnv(raw, fallback, name, 1, 65535);
+const parsePositiveInt = (raw, fallback, name) => parseIntEnv(raw, fallback, name, 1);
+
+const parseHostAndPort = (raw, defaultPort, name) => {
+  const input = String(raw || "").trim();
+  if (!input) {
+    return { host: "", port: defaultPort };
+  }
+
+  // 支持 [ipv6]:port 和 [ipv6]
+  if (input.startsWith("[")) {
+    const closeIdx = input.indexOf("]");
+    if (closeIdx === -1) {
+      throw new Error(`Invalid IPv6 host for ${name}: ${raw}`);
+    }
+    const host = input.slice(1, closeIdx).trim();
+    const rest = input.slice(closeIdx + 1).trim();
+    if (!rest) {
+      return { host, port: defaultPort };
+    }
+    if (!rest.startsWith(":")) {
+      throw new Error(`Invalid host:port format for ${name}: ${raw}`);
+    }
+    const portStr = rest.slice(1).trim();
+    return { host, port: portStr ? parsePort(portStr, defaultPort, name) : defaultPort };
+  }
+
+  // 裸 IPv6 地址（含多个冒号）不拆分端口
+  const firstColon = input.indexOf(":");
+  if (firstColon === -1 || firstColon !== input.lastIndexOf(":")) {
+    return { host: input, port: defaultPort };
+  }
+
+  const host = input.slice(0, firstColon).trim();
+  const portStr = input.slice(firstColon + 1).trim();
+  return {
+    host,
+    port: portStr ? parsePort(portStr, defaultPort, name) : defaultPort,
+  };
+};
+
+const SERVER_PORT = parsePort(process.env.SERVER_PORT || process.env.PORT, 3000, "SERVER_PORT");
+if (SERVER_PORT + 2 > 65535) {
+  throw new Error(`SERVER_PORT (${SERVER_PORT}) too high; needs +1 and +2 ports.`);
+}
+
+const HY_PORT = parsePort(process.env.HY_PORT, SERVER_PORT, "HY_PORT"); // Hysteria2 使用 UDP，默认可与 TCP 端口共用
+const NODE_REMARK = process.env.LINK_NAME || "Node";
+const CDN_HOST = process.env.CDN_HOST || "www.visa.com.sg";
+const CUSTOM_DOMAIN = process.env.CUSTOM_DOMAIN || "www.visa.com.sg";
+
+const { host: HY_HOST, port: HY_LINK_PORT } = parseHostAndPort(
+  process.env.HY_HOST || CUSTOM_DOMAIN,
+  HY_PORT,
+  "HY_HOST"
+); // 支持 host / ipv4:port / [ipv6]:port（拆分后端口仅用于分享链接，监听仍使用 HY_PORT）
+
+const ENABLE_PQ = process.env.ENABLE_PQ !== "false";
+const VLESS_FLOW = ENABLE_PQ ? "xtls-rprx-vision" : "";
+
+// 更新、低内存与运行控制参数
+const CHECK_UPDATE = process.env.CHECK_UPDATE !== "false";
+const FORCE_UPDATE = process.env.FORCE_UPDATE === "true";
+const KEEP_BINARY = process.env.KEEP_BINARY === "true";
+const AUTO_RESTART = process.env.AUTO_RESTART === "true";
+const MAX_RESTARTS = parsePositiveInt(process.env.MAX_RESTARTS, 5, "MAX_RESTARTS");
+const DOWNLOAD_TIMEOUT_MS = parsePositiveInt(
+  process.env.DOWNLOAD_TIMEOUT_MS,
+  180_000,
+  "DOWNLOAD_TIMEOUT_MS"
+);
+const CORE_GOGC = process.env.CORE_GOGC || "50";
+const CORE_GOMEMLIMIT = process.env.CORE_GOMEMLIMIT || "";
+
+// 运行时路径常量（全部位于当前脚本目录，未指定 PROC_NAME 时随机生成）
+const BIN_NAME = process.env.PROC_NAME || crypto.randomBytes(6).toString("hex");
+const RUNTIME_DIR = __dirname;
+const CORE_BIN_PATH = path.join(RUNTIME_DIR, BIN_NAME);
+const STATE_FILE_PATH = path.join(RUNTIME_DIR, ".sys_data");
+const SHARE_LINK_PATH = path.join(RUNTIME_DIR, "LINK.txt");
+
+// ---------- 通用工具 ----------
+const formatUrlHost = (host) =>
+  host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
+
+const normalizeVer = (v) => String(v || "").trim().replace(/^v/i, "");
+
+const toPemLines = (value) => {
+  if (Array.isArray(value)) return value.length > 0 ? value : null;
+  if (typeof value === "string" && value.trim()) {
+    return value.trim().split(/\r?\n/);
+  }
+  return null;
+};
+
+const computeCertSha256 = (certificateLines) => {
+  const pem = Array.isArray(certificateLines)
+    ? certificateLines.join("\n")
+    : String(certificateLines || "");
+  const cert = new crypto.X509Certificate(pem);
+  return cert.fingerprint256.replace(/:/g, "").toLowerCase();
+};
+
+const fileExistsExecutable = async (filePath) => {
+  try {
+    await fs.access(filePath, fsConstants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+const writeFileAtomic = async (filePath, content, mode = 0o600) => {
+  const suffix = crypto.randomBytes(4).toString("hex");
+  const tmpPath = `${filePath}.${process.pid}.${suffix}.tmp`;
+  try {
+    await fs.writeFile(tmpPath, content, { mode });
+    await fs.rename(tmpPath, filePath);
+  } catch (err) {
+    await fs.rm(tmpPath, { force: true }).catch(() => {});
+    throw err;
+  }
+};
+
+const isMatchingPath = (rawUrl, targetBuf) => {
+  const reqPath = (rawUrl || "/").split(/[?#]/, 1)[0];
+  const reqBuf = Buffer.from(reqPath, "utf8");
+  return reqBuf.length === targetBuf.length && crypto.timingSafeEqual(reqBuf, targetBuf);
+};
+
+// 优先使用 Node.js 20.15+/22+ 内置 zlib.crc32，低版本（如 Node 18）回退至纯 JS 实现
+const CRC32_TABLE =
+  typeof zlib.crc32 === "function"
+    ? null
+    : (() => {
+        const table = new Uint32Array(256);
+        for (let i = 0; i < 256; i++) {
+          let c = i;
+          for (let j = 0; j < 8; j++) {
+            c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+          }
+          table[i] = c >>> 0;
+        }
+        return table;
+      })();
+
+const computeCrc32 = (chunk, previous = 0) => {
+  if (typeof zlib.crc32 === "function") {
+    return zlib.crc32(chunk, previous);
+  }
+  let crc = (previous ^ 0xffffffff) >>> 0;
+  for (let i = 0; i < chunk.length; i++) {
+    crc = CRC32_TABLE[(crc ^ chunk[i]) & 0xff] ^ (crc >>> 8);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+};
+
+// 子进程确认 spawn 后延迟删除磁盘二进制文件（Linux 上运行中进程仍持有 inode）
+const scheduleRemoveBinary = (child, filePath, delayMs = BIN_DELETE_DELAY_MS) => {
+  let timer = null;
+
+  const cleanupListeners = () => {
+    child.removeListener("spawn", onSpawn);
+    child.removeListener("exit", cancel);
+    child.removeListener("error", cancel);
+  };
+
+  const cancel = () => {
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    cleanupListeners();
+  };
+
+  const onSpawn = () => {
+    timer = setTimeout(() => {
+      timer = null;
+      cleanupListeners();
+      fs.rm(filePath, { force: true }).catch((err) => {
+        console.warn(`[warn] 删除 ${path.basename(filePath)} 失败: ${err.message}`);
+      });
+    }, delayMs);
+    timer.unref();
+  };
+
+  child.once("spawn", onSpawn);
+  child.once("exit", cancel);
+  child.once("error", cancel);
+  return cancel;
+};
+
+// ---------- 纯 Node.js 版本检测、流式下载与 ZIP 解压 ----------
+const getLocalCoreVersion = async () => {
+  try {
+    const { stdout } = await execFileAsync(CORE_BIN_PATH, ["version"], {
+      encoding: "utf8",
+      timeout: 10_000,
+      maxBuffer: 64 * 1024,
+    });
+    const match = stdout.match(/\bXray\s+v?([^\s(]+)/i);
+    return match ? normalizeVer(match[1]) : "";
+  } catch {
+    return "";
+  }
+};
+
+const getLatestCoreVersion = async (timeoutMs = 10_000) => {
+  const res = await fetch(XRAY_LATEST_URL, {
+    method: "HEAD",
+    redirect: "manual",
+    signal: AbortSignal.timeout(timeoutMs),
+    headers: { "User-Agent": USER_AGENT },
+  });
+  const location = res.headers.get("location") || "";
+  const match = location.match(/\/releases\/tag\/([^/?#]+)/);
+  if (match) {
+    return normalizeVer(decodeURIComponent(match[1]));
+  }
+  throw new Error(`Unable to parse latest version (status=${res.status})`);
+};
+
+const createFatalError = (message) => {
+  const err = new Error(message);
+  err.noRetry = true;
+  return err;
+};
+
+const downloadFileOnce = async (initialUrl, destPath, { timeoutMs = DOWNLOAD_TIMEOUT_MS } = {}) => {
+  if (!String(initialUrl).startsWith("https://")) {
+    throw createFatalError(`Refusing non-HTTPS URL: ${initialUrl}`);
+  }
+
+  const signal = AbortSignal.timeout(timeoutMs);
+  const res = await fetch(initialUrl, {
+    redirect: "follow",
+    signal,
+    headers: { "User-Agent": USER_AGENT },
+  });
+
+  if (res.url && !res.url.startsWith("https://")) {
+    await res.body?.cancel().catch(() => {});
+    throw createFatalError(`Refusing non-HTTPS redirect: ${res.url}`);
+  }
+
+  if (!res.ok) {
+    await res.body?.cancel().catch(() => {});
+    const message = `Download failed: ${res.status} ${res.statusText || ""}`.trim();
+    throw res.status >= 400 && res.status < 500
+      ? createFatalError(message)
+      : new Error(message);
+  }
+
+  if (!res.body) {
+    throw new Error("Download failed: empty response body");
+  }
+
+  await pipeline(
+    Readable.fromWeb(res.body),
+    createWriteStream(destPath, { mode: 0o600, highWaterMark: IO_CHUNK_SIZE }),
+    { signal }
+  );
+};
+
+const downloadFile = async (
+  initialUrl,
+  destPath,
+  { retries = 3, baseDelayMs = 2_000, ...opts } = {}
+) => {
+  let lastErr;
+  for (let attempt = 1; attempt <= retries; attempt++) {
+    try {
+      await downloadFileOnce(initialUrl, destPath, opts);
+      return;
+    } catch (err) {
+      lastErr = err;
+      await fs.rm(destPath, { force: true }).catch(() => {});
+      if (err.noRetry || attempt >= retries) {
+        throw err;
+      }
+      const waitMs = baseDelayMs * 2 ** (attempt - 1);
+      console.warn(`[warn] 下载中断 (${err.message})，${waitMs / 1000} 秒后重试...`);
+      await delay(waitMs);
+    }
+  }
+  throw lastErr;
+};
+
+const readExact = async (fh, buffer, length, position) => {
+  let offset = 0;
+  while (offset < length) {
+    const { bytesRead } = await fh.read(buffer, offset, length - offset, position + offset);
+    if (bytesRead === 0) {
+      throw new Error("Unexpected EOF while reading ZIP archive");
+    }
+    offset += bytesRead;
+  }
+};
+
+const extractZipEntry = async (archivePath, targetName, outputPath) => {
+  const targetNameBytes = Buffer.from(targetName, "utf8");
+  const fh = await fs.open(archivePath, "r");
+
+  try {
+    const { size: fileSize } = await fh.stat();
+    if (fileSize < 22) {
+      throw new Error("Invalid ZIP file: too small");
+    }
+
+    const tailLen = Math.min(fileSize, 65557);
+    const tailBuf = Buffer.allocUnsafe(tailLen);
+    await readExact(fh, tailBuf, tailLen, fileSize - tailLen);
+
+    let eocdPos = -1;
+    for (let i = tailLen - 22; i >= 0; i--) {
+      if (tailBuf.readUInt32LE(i) === 0x06054b50) {
+        const commentLen = tailBuf.readUInt16LE(i + 20);
+        if (i + 22 + commentLen === tailLen) {
+          eocdPos = i;
+          break;
+        }
+      }
+    }
+    if (eocdPos === -1) {
+      throw new Error("Invalid ZIP file: EOCD record not found");
+    }
+
+    const diskNo = tailBuf.readUInt16LE(eocdPos + 4);
+    const cdDisk = tailBuf.readUInt16LE(eocdPos + 6);
+    const totalEntries = tailBuf.readUInt16LE(eocdPos + 10);
+    const cdSize = tailBuf.readUInt32LE(eocdPos + 12);
+    const cdOffset = tailBuf.readUInt32LE(eocdPos + 16);
+
+    if (diskNo !== 0 || cdDisk !== 0) {
+      throw new Error("Unsupported multi-disk ZIP archive");
+    }
+    if (totalEntries === 0xffff || cdSize === 0xffffffff || cdOffset === 0xffffffff) {
+      throw new Error("Unsupported ZIP64 archive");
+    }
+    const cdEnd = cdOffset + cdSize;
+    if (cdEnd > fileSize) {
+      throw new Error("Invalid ZIP file: central directory out of bounds");
+    }
+
+    let entry = null;
+    const cdHeader = Buffer.allocUnsafe(46);
+    let pos = cdOffset;
+    for (let i = 0; i < totalEntries && pos + 46 <= cdEnd; i++) {
+      await readExact(fh, cdHeader, 46, pos);
+      if (cdHeader.readUInt32LE(0) !== 0x02014b50) {
+        throw new Error("Invalid ZIP file: bad central directory header");
+      }
+
+      const flags = cdHeader.readUInt16LE(8);
+      const method = cdHeader.readUInt16LE(10);
+      const crc32 = cdHeader.readUInt32LE(16);
+      const compSize = cdHeader.readUInt32LE(20);
+      const uncompSize = cdHeader.readUInt32LE(24);
+      const nameLen = cdHeader.readUInt16LE(28);
+      const extraLen = cdHeader.readUInt16LE(30);
+      const commentLen = cdHeader.readUInt16LE(32);
+      const localHeaderOffset = cdHeader.readUInt32LE(42);
+
+      if (pos + 46 + nameLen + extraLen + commentLen > cdEnd) {
+        throw new Error("Invalid ZIP file: truncated central directory entry");
+      }
+
+      if (nameLen === targetNameBytes.length) {
+        const nameBuf = Buffer.allocUnsafe(nameLen);
+        await readExact(fh, nameBuf, nameLen, pos + 46);
+        if (nameBuf.equals(targetNameBytes)) {
+          if ((flags & 0x1) !== 0) {
+            throw new Error(`ZIP entry "${targetName}" is encrypted`);
+          }
+          if (
+            compSize === 0xffffffff ||
+            uncompSize === 0xffffffff ||
+            localHeaderOffset === 0xffffffff
+          ) {
+            throw new Error("Unsupported ZIP64 entry");
+          }
+          entry = { method, crc32, compSize, uncompSize, localHeaderOffset };
+          break;
+        }
+      }
+      pos += 46 + nameLen + extraLen + commentLen;
+    }
+
+    if (!entry) {
+      throw new Error(`Entry "${targetName}" not found in ZIP archive`);
+    }
+    if (entry.method !== 0 && entry.method !== 8) {
+      throw new Error(`Unsupported ZIP compression method: ${entry.method}`);
+    }
+    if (entry.localHeaderOffset + 30 > fileSize) {
+      throw new Error("Invalid ZIP file: local header out of bounds");
+    }
+
+    const lfh = Buffer.allocUnsafe(30);
+    await readExact(fh, lfh, 30, entry.localHeaderOffset);
+    if (lfh.readUInt32LE(0) !== 0x04034b50) {
+      throw new Error("Invalid ZIP file: bad local file header");
+    }
+
+    const dataStart =
+      entry.localHeaderOffset + 30 + lfh.readUInt16LE(26) + lfh.readUInt16LE(28);
+    if (dataStart + entry.compSize > fileSize) {
+      throw new Error("Invalid ZIP file: compressed data out of bounds");
+    }
+
+    if (entry.compSize === 0) {
+      if (entry.method === 0 && entry.uncompSize === 0 && entry.crc32 === 0) {
+        await fs.writeFile(outputPath, "", { mode: 0o755 });
+        return;
+      }
+      throw new Error("Invalid empty compressed entry");
+    }
+
+    // 复用当前打开的 FileHandle，避免重复 open/close
+    const readStream = fh.createReadStream({
+      start: dataStart,
+      end: dataStart + entry.compSize - 1,
+      autoClose: false,
+      highWaterMark: IO_CHUNK_SIZE,
+    });
+    const writeStream = createWriteStream(outputPath, {
+      mode: 0o755,
+      highWaterMark: IO_CHUNK_SIZE,
+    });
+
+    let actualSize = 0;
+    let actualCrc = 0;
+    const verifier = new Transform({
+      highWaterMark: IO_CHUNK_SIZE,
+      transform(chunk, _, cb) {
+        actualSize += chunk.length;
+        actualCrc = computeCrc32(chunk, actualCrc);
+        cb(null, chunk);
+      },
+    });
+
+    if (entry.method === 0) {
+      await pipeline(readStream, verifier, writeStream);
+    } else {
+      const inflater = zlib.createInflateRaw({ chunkSize: IO_CHUNK_SIZE });
+      await pipeline(readStream, inflater, verifier, writeStream);
+    }
+
+    if (actualSize !== entry.uncompSize) {
+      throw new Error(`ZIP size mismatch: expected ${entry.uncompSize}, got ${actualSize}`);
+    }
+    if (actualCrc !== entry.crc32) {
+      throw new Error(`ZIP CRC-32 mismatch for ${targetName}`);
+    }
+  } finally {
+    await fh.close();
+  }
+};
+
+// ---------- 安装或按版本更新 Xray ----------
+const ARCH_MAP = {
+  x64: "64",
+  arm64: "arm64-v8a",
+  arm: "arm32-v7a",
+  ia32: "32",
+};
+
+const installCoreBinary = async () => {
+  const hasLocal = await fileExistsExecutable(CORE_BIN_PATH);
+  let isAutoUpgrade = false;
+
+  if (hasLocal && !FORCE_UPDATE) {
+    if (!CHECK_UPDATE) return;
+    try {
+      const [localVer, latestVer] = await Promise.all([
+        getLocalCoreVersion(),
+        getLatestCoreVersion(),
+      ]);
+      if (localVer && latestVer && localVer === latestVer) {
+        return;
+      }
+      console.log(`[update] 检测到 Xray 版本变化: ${localVer || "unknown"} -> ${latestVer}`);
+      isAutoUpgrade = true;
+    } catch (err) {
+      console.warn(`[warn] 检查更新失败，继续使用本地版本: ${err.message}`);
+      return;
+    }
+  }
+
+  const arch = ARCH_MAP[process.arch];
+  if (!arch) {
+    if (isAutoUpgrade) {
+      console.warn(`[warn] 不支持的架构 (${process.arch})，继续使用本地版本`);
+      return;
+    }
+    throw new Error(`Unsupported architecture: ${process.arch}`);
+  }
+
+  const suffix = `${process.pid}_${crypto.randomBytes(4).toString("hex")}`;
+  const downloadUrl = `${XRAY_LATEST_URL}/download/Xray-linux-${arch}.zip`;
+  const archivePath = path.join(RUNTIME_DIR, `pkg_${suffix}.zip`);
+  const stagedBinPath = `${CORE_BIN_PATH}.${suffix}.new`;
+
+  try {
+    await downloadFile(downloadUrl, archivePath);
+    await extractZipEntry(archivePath, "xray", stagedBinPath);
+    await fs.chmod(stagedBinPath, 0o755);
+    await fs.rename(stagedBinPath, CORE_BIN_PATH);
+    if (isAutoUpgrade) {
+      console.log("[update] Xray 更新完成");
+    }
+  } catch (err) {
+    if (isAutoUpgrade) {
+      console.warn(`[warn] 下载或解压新版本失败，继续使用本地版本: ${err.message}`);
+      return;
+    }
+    throw err;
+  } finally {
+    await fs.rm(archivePath, { force: true }).catch(() => {});
+    await fs.rm(stagedBinPath, { force: true }).catch(() => {});
+  }
+};
+
+// ---------- 持久化状态与凭证 ----------
+const readPersistedState = async () => {
+  try {
+    const raw = await fs.readFile(STATE_FILE_PATH, "utf8");
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error("State root must be a JSON object");
+    }
+    return parsed;
+  } catch (err) {
+    if (err.code === "ENOENT") return {};
+    const backupPath = `${STATE_FILE_PATH}.corrupted.${Date.now()}`;
+    console.warn(`[warn] 状态文件解析失败，已备份至 ${backupPath}: ${err.message}`);
+    await fs.rename(STATE_FILE_PATH, backupPath).catch(() => {});
+    return {};
+  }
+};
+
+const extractMlKemKeys = (stdout) => {
+  const blocks = stdout.split(/\r?\n(?=\s*Authentication:)/);
+  let section = blocks.find((block) =>
+    /^\s*Authentication:[^\r\n]*ML-KEM-768/i.test(block)
+  );
+  if (!section) {
+    const idx = stdout.search(/ML-KEM-768/i);
+    if (idx === -1) return null;
+    section = stdout.slice(idx);
+  }
+
+  const decMatch = section.match(/"decryption"\s*:\s*"([^"]+)"/);
+  const encMatch = section.match(/"encryption"\s*:\s*"([^"]+)"/);
+  if (!decMatch?.[1] || !encMatch?.[1]) return null;
+
+  return { decryption: decMatch[1], encryption: encMatch[1] };
+};
+
+const generatePqKeys = async () => {
+  try {
+    const { stdout } = await execFileAsync(CORE_BIN_PATH, ["vlessenc"], {
+      encoding: "utf8",
+      timeout: 15_000,
+      maxBuffer: 256 * 1024,
+    });
+    const extracted = extractMlKemKeys(stdout);
+    if (extracted) {
+      return extracted;
+    }
+    console.warn("[warn] 未能从 vlessenc 输出解析出成对 ML-KEM-768 密钥，将回退至 decryption=none。");
+  } catch (err) {
+    console.warn(`[warn] 执行 vlessenc 失败，将回退至 decryption=none: ${err.message}`);
+  }
+  return { decryption: "", encryption: "" };
+};
+
+const generateTlsCert = async (domain) => {
+  try {
+    const { stdout } = await execFileAsync(
+      CORE_BIN_PATH,
+      ["tls", "cert", `-domain=${domain}`],
+      { encoding: "utf8", timeout: 15_000, maxBuffer: 256 * 1024 }
+    );
+    const parsed = JSON.parse(stdout);
+    const certificate = toPemLines(parsed.certificate);
+    const key = toPemLines(parsed.key);
+    if (!certificate || !key) {
+      throw new Error("certificate 或 key 字段为空");
+    }
+    return { certificate, key };
+  } catch (err) {
+    throw new Error(`Failed to generate tls cert: ${err.message}`);
+  }
+};
+
+const resolveNodeCredentials = async () => {
+  const savedState = await readPersistedState();
+  const uuid = process.env.UUID || savedState.uuid || crypto.randomUUID();
+  const hyAuth = process.env.HY_AUTH || savedState.hyAuth || uuid;
+  const configuredPath =
+    process.env.XHTTP_PATH || savedState.xhttp || `/${crypto.randomBytes(4).toString("hex")}`;
+  const xhttpPath = configuredPath.startsWith("/") ? configuredPath : `/${configuredPath}`;
+
+  let pqKeys = {
+    decryption: process.env.VLESS_DECRYPTION || savedState.keys?.decryption || "",
+    encryption: process.env.VLESS_ENCRYPTION || savedState.keys?.encryption || "",
+  };
+
+  // 若密钥未成对存在，重新生成一对，避免只保存一半
+  if (ENABLE_PQ && (!pqKeys.decryption || !pqKeys.encryption)) {
+    pqKeys = await generatePqKeys();
+  }
+
+  let tlsCert = savedState.tlsCert;
+  let certRegenerated = false;
+  if (!tlsCert?.certificate || !tlsCert?.key || savedState.certDomain !== CUSTOM_DOMAIN) {
+    tlsCert = await generateTlsCert(CUSTOM_DOMAIN);
+    certRegenerated = true;
+  }
+
+  const certSha256 =
+    !certRegenerated && SHA256_HEX_RE.test(savedState.certSha256 || "")
+      ? savedState.certSha256.toLowerCase()
+      : computeCertSha256(tlsCert.certificate);
+
+  const hasPqPair = ENABLE_PQ && Boolean(pqKeys.decryption && pqKeys.encryption);
+
+  const nextState = {
+    ...savedState,
+    uuid,
+    hyAuth,
+    xhttp: xhttpPath,
+    keys: pqKeys,
+    certDomain: CUSTOM_DOMAIN,
+    tlsCert,
+    certSha256,
+  };
+  await writeFileAtomic(STATE_FILE_PATH, `${JSON.stringify(nextState, null, 2)}\n`, 0o600);
+
+  return { uuid, hyAuth, xhttpPath, pqKeys, hasPqPair, tlsCert, certSha256 };
+};
+
+// ---------- 构建 Xray 配置与分享链接 ----------
+const buildCoreConfig = ({ uuid, hyAuth, xhttpPath, pqKeys, hasPqPair, tlsCert }, subPath) => ({
+  log: { loglevel: "none" },
+  inbounds: [
+    {
+      port: SERVER_PORT,
+      protocol: "vless",
+      settings: {
+        fallbacks: [
+          { path: subPath, dest: SERVER_PORT + 2 },
+          { dest: SERVER_PORT + 1 },
+          { path: "/", dest: SERVER_PORT + 2 },
+        ],
+        decryption: "none",
+      },
+    },
+    {
+      port: SERVER_PORT + 1,
+      protocol: "vless",
+      settings: {
+        clients: [{ id: uuid, flow: VLESS_FLOW }],
+        decryption: hasPqPair ? pqKeys.decryption : "none",
+      },
+      streamSettings: {
+        sockopt: {
+          trustedXForwardedFor: ["CF-Connecting-IP", "X-Real-IP"],
+          tcpcongestion: "bbr",
+        },
+        network: "xhttp",
+        xhttpSettings: { path: xhttpPath },
+      },
+    },
+    {
+      port: HY_PORT,
+      protocol: "hysteria",
+      settings: {
+        version: 2,
+        clients: [{ auth: hyAuth }],
+      },
+      streamSettings: {
+        network: "hysteria",
+        hysteriaSettings: { version: 2 },
+        security: "tls",
+        tlsSettings: {
+          alpn: ["h3"],
+          certificates: [
+            {
+              certificate: tlsCert.certificate,
+              key: tlsCert.key,
+            },
+          ],
+        },
+      },
+    },
+  ],
+  dns: { servers: ["https+local://1.1.1.1/dns-query"] },
+  outbounds: [
+    {
+      protocol: "freedom",
+      tag: "direct",
+      streamSettings: {
+        sockopt: { tcpcongestion: "bbr", domainStrategy: "UseIPv4v6" },
+      },
+    },
+  ],
+});
+
+const buildShareLinks = ({ uuid, hyAuth, xhttpPath, pqKeys, hasPqPair, certSha256 }) => {
+  const vlessUrl = new URL(`vless://${uuid}@${formatUrlHost(CDN_HOST)}:443`);
+  const vlessParams = vlessUrl.searchParams;
+  vlessParams.set("security", "tls");
+  if (hasPqPair) vlessParams.set("encryption", pqKeys.encryption);
+  if (VLESS_FLOW) vlessParams.set("flow", VLESS_FLOW);
+  vlessParams.set("sni", CUSTOM_DOMAIN);
+  vlessParams.set("fp", "random");
+  vlessParams.set("alpn", "h2");
+  vlessParams.set("type", "xhttp");
+  vlessParams.set("path", xhttpPath);
+  vlessUrl.hash = encodeURIComponent(NODE_REMARK);
+
+  const hyUrl = new URL(
+    `hysteria2://${encodeURIComponent(hyAuth)}@${formatUrlHost(HY_HOST)}:${HY_LINK_PORT}`
+  );
+  const hyParams = hyUrl.searchParams;
+  hyParams.set("sni", CUSTOM_DOMAIN);
+  hyParams.set("alpn", "h3");
+  if (certSha256) {
+    hyParams.set("pinSHA256", certSha256);
+  }
+  hyUrl.hash = encodeURIComponent(`${NODE_REMARK}-HY2`);
+
+  return `${vlessUrl.toString()}\n${hyUrl.toString()}\n`;
+};
+
+// ---------- 服务启停 ----------
+const startFallbackServer = async (subPath) => {
+  const subPathBuf = Buffer.from(subPath, "utf8");
+  const deniedBuf = Buffer.from("Access Denied", "utf8");
+  const notFoundBuf = Buffer.from("Not Found", "utf8");
+  const serverErrBuf = Buffer.from("Internal Server Error", "utf8");
+
+  const sendBuffer = (res, method, status, bodyBuf, extraHeaders = {}) => {
+    if (res.destroyed || res.writableEnded) return;
+    res.writeHead(status, {
+      "Content-Type": "text/plain; charset=utf-8",
+      "Content-Length": bodyBuf.length,
+      Connection: "close",
+      ...extraHeaders,
+    });
+    res.end(method === "HEAD" ? undefined : bodyBuf);
+  };
+
+  const server = createServer((req, res) => {
+    req.on("error", () => {});
+    res.on("error", () => {});
+    req.resume();
+    const method = req.method || "GET";
+
+    if ((method === "GET" || method === "HEAD") && isMatchingPath(req.url, subPathBuf)) {
+      fs.readFile(SHARE_LINK_PATH).then(
+        (content) => {
+          sendBuffer(res, method, 200, content, { "Cache-Control": "no-store" });
+        },
+        (err) => {
+          if (err.code === "ENOENT") {
+            sendBuffer(res, method, 404, notFoundBuf, { "Cache-Control": "no-store" });
+          } else {
+            console.error("[fallback-http] read LINK.txt failed:", err.message);
+            sendBuffer(res, method, 500, serverErrBuf, { "Cache-Control": "no-store" });
+          }
+        }
+      );
+      return;
+    }
+
+    sendBuffer(res, method, 403, deniedBuf);
+  });
+
+  server.keepAliveTimeout = 5_000;
+  server.headersTimeout = 10_000;
+  server.maxConnections = 64;
+
+  server.listen(SERVER_PORT + 2, "127.0.0.1");
+  await once(server, "listening");
+  server.on("error", (err) => {
+    console.error("[fallback-http] error:", err.message);
+  });
+  return server;
+};
+
+const closeHttpServer = (server, timeoutMs = 3_000) =>
+  new Promise((resolve) => {
+    if (!server?.listening) return resolve();
+    const timer = setTimeout(resolve, timeoutMs);
+    timer.unref();
+    server.closeAllConnections?.();
+    server.close(() => {
+      clearTimeout(timer);
+      resolve();
+    });
+  });
+
+const stopChildProcess = (child, timeoutMs = 5_000) => {
+  if (!child?.pid || child.exitCode !== null || child.signalCode !== null) {
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      if (child.exitCode === null && child.signalCode === null) {
+        try {
+          child.kill("SIGKILL");
+        } catch {}
+      }
+    }, timeoutMs);
+    timer.unref();
+
+    const finish = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    child.once("exit", finish);
+    child.once("error", finish);
+    try {
+      child.kill("SIGTERM");
+    } catch {
+      finish();
+    }
+  });
+};
+
+const spawnCoreWithStdin = (configJson) => {
+  const env = { ...process.env, GOGC: CORE_GOGC };
+  if (CORE_GOMEMLIMIT) {
+    env.GOMEMLIMIT = CORE_GOMEMLIMIT;
+  }
+
+  const child = spawn(CORE_BIN_PATH, ["run", "-c", "stdin:"], {
+    stdio: ["pipe", "ignore", "ignore"],
+    env,
+  });
+
+  child.stdin.on("error", (err) => {
+    if (err.code !== "EPIPE") {
+      console.error("[core] stdin error:", err.message);
+    }
+  });
+  child.stdin.end(configJson);
+
+  return child;
+};
+
+// ---------- 主流程 ----------
+(async () => {
+  let fallbackHttpServer = null;
+  let coreProcess = null;
+  let configJson = null;
+  let cancelCoreBinCleanup = null;
+  let isShuttingDown = false;
+  let restartCount = 0;
+  let healthyTimer = null;
+  let coreRestartTimer = null;
+
+  const shutdown = async (exitCode = 0) => {
+    if (isShuttingDown) return;
+    isShuttingDown = true;
+    cancelCoreBinCleanup?.();
+    cancelCoreBinCleanup = null;
+    clearTimeout(healthyTimer);
+    clearTimeout(coreRestartTimer);
+
+    await Promise.all([
+      stopChildProcess(coreProcess),
+      closeHttpServer(fallbackHttpServer),
+    ]);
+    process.exit(exitCode);
+  };
+
+  for (const signal of ["SIGINT", "SIGTERM"]) {
+    process.once(signal, () => shutdown(0));
+  }
+
+  try {
+    await installCoreBinary();
+
+    const credentials = await resolveNodeCredentials();
+    const subPath = `/${String(credentials.uuid).trim().slice(-12)}`;
+    configJson = JSON.stringify(buildCoreConfig(credentials, subPath));
+
+    await writeFileAtomic(SHARE_LINK_PATH, buildShareLinks(credentials), 0o600);
+    fallbackHttpServer = await startFallbackServer(subPath);
+
+    const launchCore = () => {
+      cancelCoreBinCleanup?.();
+      coreProcess = spawnCoreWithStdin(configJson);
+      cancelCoreBinCleanup = KEEP_BINARY
+        ? null
+        : scheduleRemoveBinary(coreProcess, CORE_BIN_PATH);
+      if (!AUTO_RESTART) {
+        configJson = null;
+      }
+
+      clearTimeout(healthyTimer);
+      healthyTimer = setTimeout(() => {
+        restartCount = 0;
+      }, HEALTHY_RESET_MS);
+      healthyTimer.unref();
+
+      coreProcess.on("error", (err) => {
+        console.error("[core] 进程启动失败:", err.message);
+        if (!isShuttingDown) shutdown(1);
+      });
+
+      coreProcess.on("exit", (code, signal) => {
+        cancelCoreBinCleanup?.();
+        cancelCoreBinCleanup = null;
+        clearTimeout(healthyTimer);
+        if (isShuttingDown) return;
+
+        console.error(`[core] 异常退出 (code=${code}, signal=${signal})`);
+        if (AUTO_RESTART && restartCount < MAX_RESTARTS) {
+          restartCount += 1;
+          const delayMs = Math.min(1000 * 2 ** (restartCount - 1), 30_000);
+          coreRestartTimer = setTimeout(async () => {
+            if (isShuttingDown) return;
+            try {
+              if (!(await fileExistsExecutable(CORE_BIN_PATH))) {
+                await installCoreBinary();
+              }
+              if (!isShuttingDown) launchCore();
+            } catch (err) {
+              console.error("[core] 重启失败:", err.message);
+              shutdown(1);
+            }
+          }, delayMs);
+          coreRestartTimer.unref();
+          return;
+        }
+        shutdown(code ?? 1);
+      });
+    };
+
+    launchCore();
+    console.log("✅ Running...");
+  } catch (err) {
+    console.error("❌ Failed:", err.message);
+    await shutdown(1);
+  }
+})();
