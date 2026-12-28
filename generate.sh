@@ -189,8 +189,7 @@ jq -n \
                         domainStrategy: "UseIPv4v6"
                     }
                 }
-            },
-            { protocol: "blackhole", tag: "block" }
+            }
         ]
     }' > "$CONFIG_FILE"
 
