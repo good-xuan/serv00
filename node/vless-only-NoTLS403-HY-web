@@ -569,7 +569,6 @@ const buildCoreConfig = ({ uuid, hyAuth, xhttpPath, pqKeys, tlsCert }) => {
           sockopt: { tcpcongestion: "bbr", domainStrategy: "UseIPv4v6" },
         },
       },
-      { protocol: "blackhole", tag: "block" },
     ],
   };
 };
