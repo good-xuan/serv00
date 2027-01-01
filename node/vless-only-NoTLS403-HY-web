@@ -66,6 +66,14 @@ const { host: HY_HOST, port: HY_LINK_PORT } = parseHostAndPort(
 const ENABLE_PQ = process.env.ENABLE_PQ !== "false";
 const VLESS_FLOW = ENABLE_PQ ? "xtls-rprx-vision" : "";
 
+// ECH 与自签证书参数（未指定环境变量时随机生成逼真值并持久化）
+const ENABLE_ECH = process.env.ENABLE_ECH !== "false";
+const ENV_ECH_SERVER_NAME = String(process.env.ECH_SERVER_NAME || "").trim();
+const ENV_CERT_NAME = String(process.env.CERT_NAME || "").trim();
+const ENV_CERT_ORG = String(process.env.CERT_ORG || "").trim();
+const ENV_CERT_EXPIRE = String(process.env.CERT_EXPIRE || "").trim();
+const CERT_CA = process.env.CERT_CA === "true";
+
 // 伪装与运行控制参数
 const FAKE_BIN_NAME = process.env.PROC_NAME || "web";
 const FAKE_ARGV0 = process.env.PROC_ARGV0 || "nginx: worker process";
@@ -430,6 +438,119 @@ const computeCertSha256 = async (certificateLines) => {
   }
 };
 
+const extractEchKeys = (stdout) => {
+  const text = String(stdout || "");
+  if (/Failed to decode ECHServerKeys/i.test(text)) {
+    return null;
+  }
+  const configMatch = text.match(/ECH config list:\s*\r?\n\s*([^\s\r\n]+)/i);
+  const keyMatch = text.match(/ECH server keys:\s*\r?\n\s*([^\s\r\n]+)/i);
+  if (!configMatch?.[1] || !keyMatch?.[1]) {
+    return null;
+  }
+  return {
+    configList: configMatch[1].trim(),
+    serverKeys: keyMatch[1].trim(),
+  };
+};
+
+const generateEchKeys = async (serverName) => {
+  try {
+    const { stdout } = await execFileAsync(
+      CORE_BIN_PATH,
+      ["tls", "ech", "--serverName", serverName],
+      { encoding: "utf8", timeout: 15_000, maxBuffer: 256 * 1024 }
+    );
+    const extracted = extractEchKeys(stdout);
+    if (extracted) {
+      return { ...extracted, serverName };
+    }
+    console.warn("[warn] 未能从 xray tls ech 输出解析出 ECH 密钥对，将禁用 ECH。");
+  } catch (err) {
+    console.warn(`[warn] 执行 xray tls ech 失败，将禁用 ECH: ${err.message}`);
+  }
+  return { serverKeys: "", configList: "", serverName };
+};
+
+const recoverEchConfig = async (serverKeys, serverName) => {
+  try {
+    const { stdout } = await execFileAsync(
+      CORE_BIN_PATH,
+      ["tls", "ech", "-i", serverKeys],
+      { encoding: "utf8", timeout: 15_000, maxBuffer: 256 * 1024 }
+    );
+    const extracted = extractEchKeys(stdout);
+    if (extracted) {
+      return { ...extracted, serverName };
+    }
+    console.warn("[warn] 从已有 ECH Server Key 恢复 Config 失败，将重新生成 ECH 密钥对。");
+  } catch (err) {
+    console.warn(`[warn] 执行 xray tls ech -i 失败，将重新生成 ECH 密钥对: ${err.message}`);
+  }
+  return null;
+};
+
+const pickRandom = (list) => list[crypto.randomInt(list.length)];
+
+const RANDOM_ORG_PREFIXES = [
+  "Meridian", "Northwind", "Pacific", "Harbor", "Evergreen",
+  "Silverline", "Clearwater", "Redwood", "Summit", "Crestview",
+  "Brightpath", "Ironwood", "Bluepeak", "Oakridge", "Keystone",
+];
+const RANDOM_ORG_CORES = [
+  "Cloud", "Digital", "Network", "Media", "Systems",
+  "Interactive", "Hosting", "Technology", "Commerce", "Solutions",
+  "Labs", "Communications", "Software", "Services", "Data",
+];
+const RANDOM_ORG_SUFFIXES = ["Inc.", "LLC", "Ltd.", "Corp.", "Group", "Holdings"];
+
+const RANDOM_ECH_SNIS = [
+  "cloudflare-ech.com",
+];
+
+const generateRealisticCertProfile = () => {
+  const prefix = pickRandom(RANDOM_ORG_PREFIXES);
+  const core = pickRandom(RANDOM_ORG_CORES);
+  const suffix = pickRandom(RANDOM_ORG_SUFFIXES);
+  // 随机 90~390 天（按小时取整到天），贴近常规 TLS 证书有效期
+  const expireDays = 90 + crypto.randomInt(301);
+  return {
+    name: `${prefix} ${core}`,
+    org: `${prefix} ${core} ${suffix}`,
+    expire: `${expireDays * 24}h`,
+  };
+};
+
+const generateTlsCert = async (domain, { name, org, expire, ca = CERT_CA } = {}) => {
+  try {
+    const args = [
+      "tls",
+      "cert",
+      `-domain=${domain}`,
+      `-name=${name}`,
+      `-org=${org}`,
+      `-expire=${expire}`,
+    ];
+    if (ca) {
+      args.push("--ca");
+    }
+    const { stdout } = await execFileAsync(
+      CORE_BIN_PATH,
+      args,
+      { encoding: "utf8", timeout: 15_000, maxBuffer: 256 * 1024 }
+    );
+    const parsed = JSON.parse(stdout);
+    const certificate = toPemLines(parsed.certificate);
+    const key = toPemLines(parsed.key);
+    if (!certificate || !key) {
+      throw new Error("certificate 或 key 字段为空");
+    }
+    return { certificate, key };
+  } catch (err) {
+    throw new Error(`Failed to generate tls cert: ${err.message}`);
+  }
+};
+
 const resolveNodeCredentials = async () => {
   const savedState = await readPersistedState();
   const uuid = process.env.UUID || savedState.uuid || crypto.randomUUID();
@@ -462,27 +583,55 @@ const resolveNodeCredentials = async () => {
     }
   }
 
+  const fallbackCertProfile = generateRealisticCertProfile();
+  const resolvedCertName = ENV_CERT_NAME || savedState.certName || fallbackCertProfile.name;
+  const resolvedCertOrg = ENV_CERT_ORG || savedState.certOrg || fallbackCertProfile.org;
+  const resolvedCertExpire = ENV_CERT_EXPIRE || savedState.certExpire || fallbackCertProfile.expire;
+
   let tlsCert = savedState.tlsCert;
   let certRegenerated = false;
-  if (!tlsCert?.certificate || !tlsCert?.key || savedState.certDomain !== CUSTOM_DOMAIN) {
-    try {
-      const { stdout } = await execFileAsync(
-        CORE_BIN_PATH,
-        ["tls", "cert", `-domain=${CUSTOM_DOMAIN}`],
-        { encoding: "utf8", timeout: 15_000, maxBuffer: 256 * 1024 }
-      );
-      const parsed = JSON.parse(stdout);
-      const certificate = toPemLines(parsed.certificate);
-      const key = toPemLines(parsed.key);
-      if (!certificate || !key) {
-        throw new Error("certificate 或 key 字段为空");
-      }
-      tlsCert = { certificate, key };
-      certRegenerated = true;
-    } catch (err) {
-      throw new Error(`Failed to generate tls cert: ${err.message}`);
+  const certConfigChanged =
+    savedState.certDomain !== CUSTOM_DOMAIN ||
+    !savedState.certName ||
+    !savedState.certOrg ||
+    !savedState.certExpire ||
+    (ENV_CERT_NAME && savedState.certName !== ENV_CERT_NAME) ||
+    (ENV_CERT_ORG && savedState.certOrg !== ENV_CERT_ORG) ||
+    (ENV_CERT_EXPIRE && savedState.certExpire !== ENV_CERT_EXPIRE) ||
+    Boolean(savedState.certCa) !== CERT_CA;
+  if (!tlsCert?.certificate || !tlsCert?.key || certConfigChanged) {
+    tlsCert = await generateTlsCert(CUSTOM_DOMAIN, {
+      name: resolvedCertName,
+      org: resolvedCertOrg,
+      expire: resolvedCertExpire,
+      ca: CERT_CA,
+    });
+    certRegenerated = true;
+  }
+
+  const resolvedEchServerName =
+    ENV_ECH_SERVER_NAME || savedState.ech?.serverName || pickRandom(RANDOM_ECH_SNIS);
+  const envEchServerKeys = String(process.env.ECH_SERVER_KEYS || "").trim();
+  const envEchConfigList = String(process.env.ECH_CONFIG_LIST || "").trim();
+  let echKeys = {
+    serverKeys: envEchServerKeys || savedState.ech?.serverKeys || "",
+    configList: envEchConfigList || savedState.ech?.configList || "",
+    serverName: resolvedEchServerName,
+  };
+
+  if (ENABLE_ECH) {
+    const echServerNameChanged =
+      !envEchServerKeys && Boolean(ENV_ECH_SERVER_NAME) && savedState.ech?.serverName !== ENV_ECH_SERVER_NAME;
+    if (echKeys.serverKeys && !echKeys.configList) {
+      // 丢失客户端 Config 时通过 xray tls ech -i 恢复
+      const recovered = await recoverEchConfig(echKeys.serverKeys, resolvedEchServerName);
+      echKeys = recovered || (await generateEchKeys(resolvedEchServerName));
+    } else if (!echKeys.serverKeys || echServerNameChanged) {
+      echKeys = await generateEchKeys(resolvedEchServerName);
     }
   }
+
+  const hasEch = ENABLE_ECH && Boolean(echKeys.serverKeys && echKeys.configList);
 
   const certSha256 =
     !certRegenerated && savedState.certSha256
@@ -495,17 +644,22 @@ const resolveNodeCredentials = async () => {
     hyAuth,
     xhttp: xhttpPath,
     keys: pqKeys,
+    ech: echKeys,
     certDomain: CUSTOM_DOMAIN,
+    certName: resolvedCertName,
+    certOrg: resolvedCertOrg,
+    certExpire: resolvedCertExpire,
+    certCa: CERT_CA,
     tlsCert,
     certSha256,
   };
   await writeFileAtomic(STATE_FILE_PATH, `${JSON.stringify(nextState, null, 2)}\n`, 0o600);
 
-  return { uuid, hyAuth, xhttpPath, pqKeys, tlsCert, certSha256 };
+  return { uuid, hyAuth, xhttpPath, pqKeys, echKeys, hasEch, tlsCert, certSha256 };
 };
 
 // ---------- 构建核心配置与分享链接 ----------
-const buildCoreConfig = ({ uuid, hyAuth, xhttpPath, pqKeys, tlsCert }) => {
+const buildCoreConfig = ({ uuid, hyAuth, xhttpPath, pqKeys, echKeys, hasEch, tlsCert }) => {
   const hasPqPair = ENABLE_PQ && Boolean(pqKeys.decryption && pqKeys.encryption);
 
   return {
@@ -550,6 +704,7 @@ const buildCoreConfig = ({ uuid, hyAuth, xhttpPath, pqKeys, tlsCert }) => {
           security: "tls",
           tlsSettings: {
             alpn: ["h3"],
+            ...(hasEch ? { minVersion: "1.3", echServerKeys: echKeys.serverKeys } : {}),
             certificates: [
               {
                 certificate: tlsCert.certificate,
@@ -573,7 +728,7 @@ const buildCoreConfig = ({ uuid, hyAuth, xhttpPath, pqKeys, tlsCert }) => {
   };
 };
 
-const buildShareLinks = ({ uuid, hyAuth, xhttpPath, pqKeys, certSha256 }) => {
+const buildShareLinks = ({ uuid, hyAuth, xhttpPath, pqKeys, echKeys, hasEch, certSha256 }) => {
   const hasPqPair = ENABLE_PQ && Boolean(pqKeys.decryption && pqKeys.encryption);
 
   const vlessUrl = new URL(`vless://${uuid}@${CDN_HOST}:443`);
@@ -594,6 +749,9 @@ const buildShareLinks = ({ uuid, hyAuth, xhttpPath, pqKeys, certSha256 }) => {
   hyParams.set("alpn", "h3");
   if (certSha256) {
     hyParams.set("pinSHA256", certSha256);
+  }
+  if (hasEch) {
+    hyParams.set("ech", echKeys.configList);
   }
   hyUrl.hash = encodeURIComponent(`${NODE_REMARK}-HY2`);
 
