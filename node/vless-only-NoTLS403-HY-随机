@@ -689,9 +689,7 @@ const RANDOM_ECH_SNIS = [
   "www.microsoft.com",
   "www.amazon.com",
   "cdn.jsdelivr.net",
-  "fonts.googleapis.com",
   "static.cloudflareinsights.com",
-  "ajax.googleapis.com",
   "www.samsung.com",
 ];
 
