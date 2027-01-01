@@ -685,12 +685,6 @@ const RANDOM_ORG_SUFFIXES = ["Inc.", "LLC", "Ltd.", "Corp.", "Group", "Holdings"
 
 const RANDOM_ECH_SNIS = [
   "cloudflare-ech.com",
-  "www.cloudflare.com",
-  "www.microsoft.com",
-  "www.amazon.com",
-  "cdn.jsdelivr.net",
-  "static.cloudflareinsights.com",
-  "www.samsung.com",
 ];
 
 const generateRealisticCertProfile = () => {
